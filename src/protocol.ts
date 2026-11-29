@@ -1,0 +1,192 @@
+/**
+ * Minimal Agent Client Protocol (ACP) surface spoken to `vibe-acp`.
+ *
+ * Hand-written rather than imported: ACP is a small, versioned JSON-RPC schema,
+ * and pinning the pieces we speak keeps the plugin free of a runtime dependency.
+ * Method names and payload shapes follow ACP schema-v1.16.0 (protocolVersion 1),
+ * which is what `vibe-acp` 3.1.x advertises (verified against 3.1.5).
+ *
+ * This client advertises no capabilities at all: Vibe 3.1.x runs its own native
+ * file and shell tools with no client-side delegation, so there is nothing to
+ * bridge and nothing to give away. The empty object is what "use your own
+ * tools" looks like on the wire.
+ */
+
+export const PROTOCOL_VERSION = 1;
+
+/** The agent versions this client has been verified against. */
+export const EXPECTED_AGENT_VERSIONS = ["3.1.5"] as const;
+
+export const AGENT_METHODS = {
+  initialize: "initialize",
+  newSession: "session/new",
+  setConfigOption: "session/set_config_option",
+  prompt: "session/prompt",
+  cancel: "session/cancel",
+  closeSession: "session/close",
+} as const;
+
+export const CLIENT_METHODS = {
+  requestPermission: "session/request_permission",
+  sessionUpdate: "session/update",
+} as const;
+
+export type JsonRpcId = number | string;
+
+export interface AcpImplementation {
+  name: string;
+  title?: string;
+  version: string;
+}
+
+export interface AcpAuthMethod {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
+export interface AcpInitializeResult {
+  protocolVersion: number;
+  agentInfo?: AcpImplementation;
+  agentCapabilities?: Record<string, unknown>;
+  authMethods?: AcpAuthMethod[];
+}
+
+export interface AcpConfigSelectOption {
+  value: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface AcpConfigOption {
+  id: string;
+  name?: string;
+  type?: "select" | "boolean";
+  category?: string | null;
+  currentValue?: string | boolean | null;
+  options?: AcpConfigSelectOption[];
+}
+
+export interface AcpSessionNewResult {
+  sessionId: string;
+  modes?: {
+    currentModeId?: string;
+    availableModes?: { id: string; name?: string; description?: string | null }[];
+  } | null;
+  configOptions?: AcpConfigOption[] | null;
+}
+
+/**
+ * What one permission option would grant, as Vibe describes it. `required_permissions`
+ * is a list of `{ label, invocation_pattern?, session_pattern? }`; `label` is the
+ * human-readable pattern the approval covers.
+ */
+export interface AcpPermissionRequirement {
+  label?: string;
+  scope?: string;
+  invocation_pattern?: string;
+  session_pattern?: string;
+  [key: string]: unknown;
+}
+
+export interface AcpPermissionOption {
+  optionId: string;
+  name?: string;
+  kind?: string;
+  /** Wire name is `_meta` (ACP reserves it); the ACP library calls it `field_meta`. */
+  _meta?: { required_permissions?: AcpPermissionRequirement[] } | null;
+}
+
+export interface AcpToolCallRef {
+  toolCallId?: string;
+  title?: string;
+  kind?: string;
+  status?: string;
+}
+
+export interface AcpPermissionRequest {
+  sessionId: string;
+  toolCall?: AcpToolCallRef;
+  options?: AcpPermissionOption[];
+}
+
+export type AcpPermissionOutcome =
+  | { outcome: "selected"; optionId: string }
+  | { outcome: "cancelled" };
+
+/** `session/update` payloads. `sessionUpdate` is the discriminator. */
+export interface AcpSessionUpdate {
+  sessionUpdate: string;
+  content?: { type?: string; text?: string } | null;
+  toolCallId?: string;
+  title?: string;
+  kind?: string;
+  status?: string;
+  used?: number;
+  size?: number;
+  cost?: { amount: number; currency: string } | null;
+  /** Wire name `_meta`; carries `promptTokens`, `completionTokens`, `totalTokens`, ... */
+  _meta?: Record<string, unknown> | null;
+  fieldMeta?: Record<string, unknown> | null;
+}
+
+export interface AcpUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedReadTokens?: number;
+}
+
+export interface AcpPromptResult {
+  stopReason: string;
+  usage?: AcpUsage | null;
+}
+
+export interface AcpUsageMeta {
+  steps?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  cachedTokens?: number;
+  totalTokens?: number;
+  tokensPerSecond?: number;
+  lastTurnTotalTokens?: number;
+}
+
+/**
+ * Read the per-side token counts out of a `usage_update`. Vibe puts them under
+ * `_meta` (the ACP library's `field_meta`); keep the report when it carries a
+ * total, a per-side pair, or nothing at all — some agents report only one.
+ */
+export function readUsageMeta(update: AcpSessionUpdate): AcpUsageMeta | undefined {
+  const raw = update._meta ?? update.fieldMeta;
+  if (!raw || typeof raw !== "object") return undefined;
+  return raw as AcpUsageMeta;
+}
+
+/** `session/close` exists in v1 only when the agent advertises it. */
+export function supportsSessionClose(init: AcpInitializeResult): boolean {
+  const sessionCapabilities = init.agentCapabilities?.sessionCapabilities;
+  if (!sessionCapabilities || typeof sessionCapabilities !== "object") return false;
+  const close = (sessionCapabilities as Record<string, unknown>).close;
+  return typeof close === "object" && close !== null;
+}
+
+/** Split a semver into a `[major, minor, patch]` triple, or null. */
+export function parseSemver(version: string): [number, number, number] | null {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * True when the agent is within the family this client is verified for.
+ * 3.1.5 is the pinned target; later 3.1.x patches are accepted. A different
+ * minor or major is a protocol-drift risk and is refused loudly.
+ */
+export function isCompatibleAgentVersion(version: string | undefined): boolean {
+  if (!version) return false;
+  const parsed = parseSemver(version);
+  if (!parsed) return false;
+  const [major, minor] = parsed;
+  return major === 3 && minor === 1;
+}

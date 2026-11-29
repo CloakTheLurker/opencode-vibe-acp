@@ -1,0 +1,615 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+
+import {
+  AGENT_METHODS,
+  type AcpInitializeResult,
+  type AcpPermissionOutcome,
+  type AcpPermissionRequest,
+  type AcpPromptResult,
+  type AcpSessionNewResult,
+  type AcpSessionUpdate,
+  type JsonRpcId,
+} from "./protocol.ts";
+
+/** A JSON-RPC error returned by the agent, or a transport failure. */
+export class AcpError extends Error {
+  readonly code?: number;
+  readonly data?: unknown;
+
+  constructor(message: string, code?: number, data?: unknown) {
+    super(message);
+    this.name = "AcpError";
+    this.code = code;
+    this.data = data;
+  }
+}
+
+export class AcpTimeoutError extends AcpError {
+  readonly method: string;
+  /** True when the deadline was "no update for N", not an absolute budget. */
+  readonly silent: boolean;
+
+  constructor(method: string, timeoutMs: number, silent = false) {
+    super(
+      silent
+        ? `${method} stalled: no update from the agent for ${formatDuration(timeoutMs)}`
+        : `${method} did not answer within ${formatDuration(timeoutMs)}`,
+    );
+    this.name = "AcpTimeoutError";
+    this.method = method;
+    this.silent = silent;
+  }
+}
+
+export class AcpAbortError extends AcpError {
+  constructor(method: string) {
+    super(`${method} cancelled`);
+    this.name = "AcpAbortError";
+  }
+}
+
+/** A frame larger than this is a bug or a runaway agent, not real traffic. */
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const STDERR_TAIL_BYTES = 8 * 1024;
+/** Control requests (initialize, session/new, set_config_option) are fast; 30s is generous. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** How long an aborted prompt waits for the agent to acknowledge the cancel. */
+const DEFAULT_ABORT_GRACE_MS = 5_000;
+/** How long dispose waits between SIGTERM and SIGKILL. */
+const TERMINATE_GRACE_MS = 2_500;
+
+/** Command to spawn. A blank override means "not set", not "spawn nothing". */
+export function resolveCommand(command?: string): string {
+  return command?.trim() || "vibe-acp";
+}
+
+export type PermissionHandler = (
+  request: AcpPermissionRequest,
+) => AcpPermissionOutcome | Promise<AcpPermissionOutcome>;
+
+export interface AcpClientOptions {
+  /** Binary to run. Defaults to `vibe-acp`. */
+  command?: string;
+  args?: string[];
+  /** Working directory the agent process is spawned in (and sessions default to). */
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  /** Per-request timeout when a caller does not pass one. 0 disables. */
+  requestTimeoutMs?: number;
+  /** How long an aborted request waits for the agent to acknowledge the cancel. */
+  abortGraceMs?: number;
+  /**
+   * Spawn the agent in its own process group and detach it from our event loop.
+   * A warm pool process must outlive idle periods and a server shutdown; teardown
+   * is a group kill, so a crashed server cannot orphan the agent.
+   */
+  detached?: boolean;
+  onSessionUpdate?: (sessionId: string, update: AcpSessionUpdate) => void;
+  onPermissionRequest?: PermissionHandler;
+  onStderr?: (chunk: string) => void;
+  /** Called once, on the agent process's exit (or spawn failure). */
+  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+}
+
+interface PendingRequest {
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer?: NodeJS.Timeout;
+  silenceTimer?: NodeJS.Timeout;
+  /** The "no update for N" budget, so a data event can restart the window. */
+  silenceBudgetMs?: number;
+  abortGraceTimer?: NodeJS.Timeout;
+  cleanup?: () => void;
+}
+
+interface RequestOptions {
+  signal?: AbortSignal;
+  /** Absolute deadline. 0 disables it. */
+  timeoutMs?: number;
+  /**
+   * "No update for N" deadline: any frame from the agent resets it. A prompt
+   * must not wait out a full turn budget on a hung agent — silence is the
+   * failure that is actually observable mid-turn.
+   */
+  silenceMs?: number;
+  /** Notification sent to the agent when `signal` aborts (e.g. session/cancel). */
+  cancelMethod?: string;
+  cancelParams?: Record<string, unknown>;
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1_000) return `${ms}ms`;
+  const seconds = Math.round(ms / 1_000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest ? `${minutes}m${rest}s` : `${minutes}m`;
+}
+
+function keepTail(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  return text.slice(text.length - limit);
+}
+
+/**
+ * Kill a process group (POSIX) or the process itself, swallowing "already gone".
+ * A crashed OpenCode server must not be able to leak `vibe-acp` children, so the
+ * group is the unit of teardown on platforms that support it.
+ */
+export function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (!pid) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Group gone (already exited, or never formed): fall through to the
+      // single process.
+    }
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Already dead.
+  }
+}
+
+/**
+ * Newline-delimited JSON-RPC 2.0 client for one ACP agent on stdio.
+ *
+ * One instance owns one agent process. Every request settles exactly once:
+ * on response, on timeout, on silence, on abort (after a grace window), on
+ * agent exit, or on dispose. Nothing here retries; callers decide what a
+ * failure means.
+ */
+export class AcpClient {
+  private readonly options: Required<
+    Pick<AcpClientOptions, "command" | "args" | "cwd" | "requestTimeoutMs" | "abortGraceMs" | "detached">
+  > &
+    Omit<AcpClientOptions, "command" | "args" | "cwd" | "requestTimeoutMs" | "abortGraceMs" | "detached">;
+
+  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly pending = new Map<JsonRpcId, PendingRequest>();
+  private readonly exitPromise: Promise<void>;
+  private buffer = "";
+  private stderrTail = "";
+  private nextId = 1;
+  private settled = false;
+  private disposed = false;
+  private exited = false;
+
+  constructor(options: AcpClientOptions) {
+    this.options = {
+      ...options,
+      command: resolveCommand(options.command),
+      args: options.args ?? [],
+      cwd: options.cwd,
+      requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      abortGraceMs: options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS,
+      detached: options.detached ?? false,
+    };
+
+    this.child = spawn(this.options.command, this.options.args, {
+      cwd: this.options.cwd,
+      env: this.options.env ?? process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: this.options.detached && process.platform !== "win32",
+      windowsHide: true,
+    });
+
+    // Keep the agent process ref'd: dispose() must be able to wait for the
+    // exit to complete teardown deterministically. The OpenCode server is the
+    // long-lived process anyway; a crashed server's orphans are reaped by the
+    // pid-registry sweep at the next startup. (An unref'd child here would let
+    // a plain `node` host exit before dispose finishes, leaving the kill half
+    // done.)
+
+    this.child.stdout.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk: string) => this.onData(chunk));
+
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", (chunk: string) => {
+      this.stderrTail = keepTail(this.stderrTail + chunk, STDERR_TAIL_BYTES);
+      this.options.onStderr?.(chunk);
+    });
+
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.child.once("error", (error: Error) => {
+        this.exited = true;
+        this.settleAll(
+          new AcpError(`could not start "${this.options.command}": ${error.message}`),
+        );
+        this.options.onExit?.(null, null);
+        resolve();
+      });
+      this.child.once("exit", (code, signal) => {
+        this.exited = true;
+        this.settleAll(
+          new AcpError(
+            `agent exited before answering (code ${code ?? "null"}, signal ${signal ?? "none"})` +
+              this.describeStderr(),
+          ),
+        );
+        this.options.onExit?.(code, signal);
+        resolve();
+      });
+    });
+  }
+
+  /** The spawned process id, for teardown bookkeeping. */
+  get pid(): number | undefined {
+    return this.child.pid;
+  }
+
+  /** True once the process has exited (or spawn failed). */
+  get isExited(): boolean {
+    return this.exited;
+  }
+
+  /** Errors from the last stderr burst, appended to transport failures. */
+  private describeStderr(): string {
+    const tail = this.stderrTail.trim();
+    return tail ? `: ${keepTail(tail, 600)}` : "";
+  }
+
+  /** Current stderr tail, for diagnostics after a failure. */
+  getStderr(): string {
+    return this.stderrTail;
+  }
+
+  async initialize(
+    clientInfo: { name: string; title?: string; version: string },
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<AcpInitializeResult> {
+    return this.request<AcpInitializeResult>(
+      AGENT_METHODS.initialize,
+      {
+        protocolVersion: 1,
+        // No capabilities at all: Vibe 3.1.x has no client-side tool delegation,
+        // so an empty object is both accurate and the safest answer.
+        clientCapabilities: {},
+        clientInfo,
+      },
+      options,
+    );
+  }
+
+  async newSession(
+    cwd: string,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<AcpSessionNewResult> {
+    return this.request<AcpSessionNewResult>(
+      AGENT_METHODS.newSession,
+      { cwd, mcpServers: [] },
+      options,
+    );
+  }
+
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string | boolean,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<AcpSessionNewResult["configOptions"] | undefined> {
+    const result = await this.request<{ configOptions?: AcpSessionNewResult["configOptions"] }>(
+      AGENT_METHODS.setConfigOption,
+      // `type` describes the value's shape, not the option kind: ACP defines
+      // "boolean" and "id" (id is the default for string values).
+      { sessionId, configId, value, type: typeof value === "boolean" ? "boolean" : "id" },
+      options,
+    );
+    return result?.configOptions;
+  }
+
+  /**
+   * Send one prompt and wait for the turn to finish. An abort sends
+   * `session/cancel` and gives the agent `abortGraceMs` to stop cleanly; if it
+   * answers with `stopReason: cancelled` the caller sees a normal result.
+   */
+  async prompt(
+    sessionId: string,
+    text: string,
+    options: { signal?: AbortSignal; timeoutMs?: number; silenceMs?: number } = {},
+  ): Promise<AcpPromptResult> {
+    return this.request<AcpPromptResult>(
+      AGENT_METHODS.prompt,
+      { sessionId, prompt: [{ type: "text", text }] },
+      {
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+        silenceMs: options.silenceMs,
+        cancelMethod: AGENT_METHODS.cancel,
+        cancelParams: { sessionId },
+      },
+    );
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    // Best effort and short: teardown must not wait on an agent that is already
+    // wedged, since dispose() can kill it.
+    await this.request<unknown>(AGENT_METHODS.closeSession, { sessionId }, { timeoutMs: 5_000 });
+  }
+
+  /**
+   * Tell the agent to stop the current turn, best effort. Used when a prompt
+   * has already settled (timeout, silence) but the agent may still be running
+   * the model, so it does not keep spending tokens after the client gave up.
+   */
+  cancel(sessionId: string): void {
+    try {
+      this.send({ jsonrpc: "2.0", method: AGENT_METHODS.cancel, params: { sessionId } });
+    } catch {
+      // Connection is gone; the pending prompt already failed.
+    }
+  }
+
+  async request<T>(method: string, params: unknown, options: RequestOptions = {}): Promise<T> {
+    if (this.settled) {
+      throw new AcpError(`cannot send ${method}: connection is closed`);
+    }
+    if (options.signal?.aborted) {
+      throw new AcpAbortError(method);
+    }
+
+    const id = this.nextId++;
+    const timeoutMs = options.timeoutMs ?? this.options.requestTimeoutMs;
+
+    return new Promise<T>((resolve, reject) => {
+      const pending: PendingRequest = {
+        method,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      };
+
+      const settle = (fn: () => void) => {
+        this.clearPending(id, pending);
+        fn();
+      };
+
+      if (timeoutMs > 0) {
+        pending.timer = setTimeout(() => {
+          settle(() => reject(new AcpTimeoutError(method, timeoutMs)));
+        }, timeoutMs);
+        pending.timer.unref?.();
+      }
+
+      if (options.silenceMs && options.silenceMs > 0) {
+        pending.silenceBudgetMs = options.silenceMs;
+        this.armSilence(id, pending);
+      }
+
+      if (options.signal) {
+        const onAbort = () => {
+          if (!options.cancelMethod) {
+            settle(() => reject(new AcpAbortError(method)));
+            return;
+          }
+          // After cancellation starts, only the grace window should time out
+          // this request; the original deadline can no longer win the race.
+          if (pending.timer) clearTimeout(pending.timer);
+          pending.timer = undefined;
+          try {
+            this.send({
+              jsonrpc: "2.0",
+              method: options.cancelMethod,
+              params: options.cancelParams,
+            });
+          } catch (error) {
+            settle(() => reject(error as Error));
+            return;
+          }
+          pending.abortGraceTimer = setTimeout(() => {
+            settle(() => reject(new AcpAbortError(method)));
+          }, this.options.abortGraceMs);
+          pending.abortGraceTimer.unref?.();
+        };
+        options.signal.addEventListener("abort", onAbort, { once: true });
+        pending.cleanup = () => options.signal?.removeEventListener("abort", onAbort);
+      }
+
+      this.pending.set(id, pending);
+      try {
+        this.send({ jsonrpc: "2.0", id, method, params });
+      } catch (error) {
+        settle(() => reject(error as Error));
+      }
+    });
+  }
+
+  /**
+   * Close the agent process, escalating to a group SIGTERM and then SIGKILL.
+   * Idempotent; resolves once the process is gone.
+   */
+  async dispose(): Promise<void> {
+    if (this.disposed) {
+      await this.exitPromise;
+      return;
+    }
+    this.disposed = true;
+
+    try {
+      this.child.stdin.end();
+    } catch {
+      // The pipe may already be gone; the exit path below still applies.
+    }
+
+    if (!(await this.waitForExit(TERMINATE_GRACE_MS))) {
+      killGroup(this.child.pid, "SIGTERM");
+      if (!(await this.waitForExit(TERMINATE_GRACE_MS))) {
+        killGroup(this.child.pid, "SIGKILL");
+        await this.waitForExit(TERMINATE_GRACE_MS);
+      }
+    }
+
+    this.settleAll(new AcpError("connection disposed"));
+  }
+
+  private async waitForExit(timeoutMs: number): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([this.exitPromise.then(() => true), timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private send(message: Record<string, unknown>): void {
+    if (this.settled || this.disposed) {
+      throw new AcpError(`cannot send ${String(message.method ?? "response")}: connection is closed`);
+    }
+    try {
+      this.child.stdin.write(`${JSON.stringify(message)}\n`);
+    } catch (error) {
+      throw new AcpError(`write to agent failed: ${(error as Error).message}`);
+    }
+  }
+
+  private onData(chunk: string): void {
+    // Any bytes from the agent are life: restart the silence window of every
+    // in-flight request that has one, so a long but chatty turn never looks
+    // like a hang.
+    for (const [id, pending] of this.pending) {
+      if (pending.silenceBudgetMs) {
+        this.armSilence(id, pending);
+      }
+    }
+
+    this.buffer += chunk;
+    let newline = this.buffer.indexOf("\n");
+    while (newline !== -1) {
+      const line = this.buffer.slice(0, newline);
+      this.buffer = this.buffer.slice(newline + 1);
+      if (line.trim()) this.onLine(line);
+      newline = this.buffer.indexOf("\n");
+    }
+
+    if (this.buffer.length > MAX_FRAME_BYTES) {
+      this.buffer = "";
+      this.settleAll(new AcpError("agent sent an oversized frame; dropping the connection"));
+    }
+  }
+
+  /** (Re)start one request's "no update for N" window. */
+  private armSilence(id: JsonRpcId, pending: PendingRequest): void {
+    if (pending.silenceTimer) clearTimeout(pending.silenceTimer);
+    pending.silenceTimer = setTimeout(() => {
+      this.clearPending(id, pending);
+      pending.reject(new AcpTimeoutError(pending.method, pending.silenceBudgetMs!, true));
+    }, pending.silenceBudgetMs);
+    pending.silenceTimer.unref?.();
+  }
+
+  private onLine(line: string): void {
+    let message: Record<string, unknown>;
+    try {
+      message = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      // Agents occasionally print diagnostics on stdout. Ignore unusable lines
+      // rather than failing a turn over them.
+      return;
+    }
+    if (!message || typeof message !== "object") return;
+
+    const hasId = "id" in message && message.id !== null && message.id !== undefined;
+    const method = typeof message.method === "string" ? message.method : undefined;
+
+    if (method && hasId) {
+      void this.onIncomingRequest(message.id as JsonRpcId, method, message.params);
+      return;
+    }
+    if (method) {
+      this.onNotification(method, message.params);
+      return;
+    }
+    if (hasId) {
+      this.onResponse(message.id as JsonRpcId, message);
+    }
+  }
+
+  private onResponse(id: JsonRpcId, message: Record<string, unknown>): void {
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.clearPending(id, pending);
+
+    const error = message.error as { code?: number; message?: string; data?: unknown } | undefined;
+    if (error) {
+      pending.reject(new AcpError(error.message ?? `${pending.method} failed`, error.code, error.data));
+      return;
+    }
+    pending.resolve(message.result);
+  }
+
+  private onNotification(method: string, params: unknown): void {
+    if (method !== "session/update") return;
+    const payload = params as { sessionId?: string; update?: AcpSessionUpdate } | undefined;
+    if (!payload?.sessionId || !payload.update) return;
+    this.options.onSessionUpdate?.(payload.sessionId, payload.update);
+  }
+
+  private async onIncomingRequest(
+    id: JsonRpcId,
+    method: string,
+    params: unknown,
+  ): Promise<void> {
+    if (method !== "session/request_permission") {
+      // Elicitation, client fs, terminal, MCP: none advertised, so a
+      // well-behaved agent never asks. Refusing keeps a misbehaving one from
+      // borrowing this client's authority.
+      this.respondError(id, -32601, `${method} is not supported by this client`);
+      return;
+    }
+
+    let outcome: AcpPermissionOutcome = { outcome: "cancelled" };
+    try {
+      const request = params as AcpPermissionRequest;
+      outcome = (await this.options.onPermissionRequest?.(request)) ?? outcome;
+    } catch {
+      // A failing policy must cancel, never hang the agent.
+      outcome = { outcome: "cancelled" };
+    }
+    this.respond(id, { outcome });
+  }
+
+  private respond(id: JsonRpcId, result: unknown): void {
+    try {
+      this.send({ jsonrpc: "2.0", id, result });
+    } catch {
+      // The connection is already gone; the pending request handles the error.
+    }
+  }
+
+  private respondError(id: JsonRpcId, code: number, message: string): void {
+    try {
+      this.send({ jsonrpc: "2.0", id, error: { code, message } });
+    } catch {
+      // Same as respond().
+    }
+  }
+
+  private clearPending(id: JsonRpcId, pending: PendingRequest): void {
+    this.pending.delete(id);
+    if (pending.timer) clearTimeout(pending.timer);
+    if (pending.silenceTimer) clearTimeout(pending.silenceTimer);
+    if (pending.abortGraceTimer) clearTimeout(pending.abortGraceTimer);
+    pending.cleanup?.();
+    pending.timer = undefined;
+    pending.silenceTimer = undefined;
+    pending.abortGraceTimer = undefined;
+    pending.cleanup = undefined;
+  }
+
+  private settleAll(error: Error): void {
+    if (this.settled) return;
+    this.settled = true;
+    const entries = [...this.pending.entries()];
+    for (const [id, pending] of entries) {
+      this.clearPending(id, pending);
+      pending.reject(error);
+    }
+  }
+}
