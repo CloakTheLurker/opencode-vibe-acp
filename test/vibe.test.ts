@@ -248,6 +248,49 @@ test("two concurrent calls on different cwds: two processes, independent", async
   await b.pool.disposeAll();
 });
 
+test("acquire after disposeAll is refused instead of spawning an orphan", async () => {
+  // Unloading the plugin must fence the pool: a call that lands during or
+  // after the teardown would otherwise spawn a process nobody reaps (the
+  // sweep timer is already cleared), leaving 160-280 MB and a registry row
+  // the next startup's orphan sweep keeps forever (the server pid is still
+  // alive, so the row "belongs" to it).
+  const { pool, promise } = run("default");
+  await promise;
+  await pool.disposeAll();
+  await assert.rejects(pool.acquire(scratch), /shutting down/);
+  assert.equal(pool.size, 0, "no process was started for the late call");
+  // A second unload is a no-op, not an error.
+  await pool.disposeAll();
+});
+
+test("a creation that finishes after disposeAll is torn down by itself", async () => {
+  // The fence must cover the in-flight cold start, not just new acquire
+  // calls: a spawn that resolves AFTER disposeAll captured its key list would
+  // otherwise be invisible to the teardown. (The default 30-minute idle
+  // window is deliberate: a leaked entry must not get away with being
+  // reclaimed by its own idle timer — that is the bug under test.)
+  const cold = new VibeAgentPool({
+    command: "node",
+    args: [FAKE_AGENT, "slowinit"],
+    ephemeral: true,
+  });
+  const creating = cold.acquire(scratch);
+  await new Promise((r) => setTimeout(r, 50)); // handshake (300ms) is in flight
+  await cold.disposeAll(); // captures an empty key list; the creation is in `creating`
+  const acquired = await creating.then(
+    (agent) => agent,
+    (error) => {
+      assert.match(String(error), /shutting down/);
+      return undefined;
+    },
+  );
+  if (acquired) acquired.release();
+  // Give the self-teardown (the dispose ladder) a moment to land.
+  await new Promise((r) => setTimeout(r, 1_000));
+  assert.equal(cold.size, 0, "the late creation did not leave a warm process");
+  await cold.disposeAll();
+});
+
 test("cancelling one call on a shared process does not kill the sibling", async () => {
   // The refcount invariant from the plan: one call's cancel (and its end-of-
   // turn release) must not tear down the process a sibling is still using.
@@ -428,4 +471,100 @@ test("pathFromTitle: pulls the path out of edit/write titles only", () => {
   assert.equal(pathFromTitle("edit", "Edit the main module"), undefined);
   assert.equal(pathFromTitle("execute", "Edit src/foo.py"), undefined, "non-edit kinds ignored");
   assert.equal(pathFromTitle("read", "Open src/foo.py"), undefined, "read kinds ignored");
+});
+
+test("vibeResource: the resource is the action, literalized (no wildcards)", async () => {
+  // The regression this guards: the resource used to be the fixed heading,
+  // so one "always" approved every Vibe action. It must be the action — and
+  // with OpenCode's wildcard characters stripped, so a saved rule cannot
+  // match more than the user saw (Vibe's own labels end in " *").
+  const { vibeResource } = await import("../index.ts");
+  assert.equal(vibeResource("bash: git status"), "vibe: bash: git status");
+  assert.equal(vibeResource("Vibe wants to act"), "vibe: Vibe wants to act");
+  // Vibe's session patterns carry a trailing wildcard: it must not survive
+  // into the resource.
+  assert.equal(vibeResource("bash: npm test *"), "vibe: bash: npm test");
+  assert.equal(vibeResource("bash: rm -rf node_modules *"), "vibe: bash: rm -rf node_modules");
+  // Attacker-influenced wildcards in a title cannot widen the saved grant.
+  assert.equal(vibeResource("bash: *"), "vibe: bash:");
+  assert.equal(vibeResource("bash: git status ?"), "vibe: bash: git status");
+  // A title of pure wildcards must not fall back to the raw string: that
+  // would save a match-everything rule.
+  assert.equal(vibeResource("*"), "vibe: (unnamed action)");
+  assert.equal(vibeResource("****??"), "vibe: (unnamed action)");
+  // Ordinary punctuation is untouched, so rules stay close to what was shown.
+  assert.equal(vibeResource("bash: pip install requests"), "vibe: bash: pip install requests");
+});
+
+test("permission ask: the title the bridge sees is the action, not the heading", async () => {
+  // End-to-end through runVibeTask: decidePermission must hand the bridge the
+  // action title (here from the option label, the real no-title wire shape),
+  // and the message carries the heading. A regression to a constant heading
+  // as title would re-blanket "always" approvals.
+  const { pool, askCalls, promise } = run("permission", {
+    permission: "ask",
+    agentArgs: ["no-title"],
+  });
+  await promise;
+  assert.equal(askCalls.length, 1);
+  assert.equal(askCalls[0]!.title, "bash: git status", "title is the action");
+  assert.match(askCalls[0]!.message, /^Vibe wants to act/, "heading is in the message");
+  await pool.disposeAll();
+});
+
+test("permission ask: with no wire title and no labels, the streamed tool title names the action", async () => {
+  // The real agent publishes the tool (title streamed) before it asks for
+  // permission. When neither the wire request nor the option labels carry a
+  // name, the streamed title is the only source — and it must be what the
+  // user sees and what "always" would save.
+  const { pool, askCalls, promise } = run("permission", {
+    permission: "ask",
+    agentArgs: ["no-title,no-labels"],
+  });
+  const result = await promise;
+  assert.equal(askCalls.length, 1, "the permission prompt was invoked");
+  assert.equal(askCalls[0]!.title, "bash: git status", "the streamed tool title names the action");
+  assert.match(result.text, /Selected allow_always/, "the turn completed on the approval");
+  await pool.disposeAll();
+});
+
+test("a long permission decision does not burn the absolute turn budget", async () => {
+  // The agent asks permission, then is quiet while the user takes 5.3 s to
+  // decide — past the 5 s turn budget (handshake + ask overhead ~0.1 s),
+  // while the post-approval step alone (0.5 s) fits comfortably under a
+  // fresh budget. The budget must pause for the decision (the agent is
+  // waiting on the user, not hung): before the fix it fired at ~5.1 s,
+  // mid-decision, killing a turn that had done nothing wrong — and the error
+  // would have claimed the agent was "still working".
+  const { pool, askCalls, promise } = run("permission-park", {
+    permission: "ask",
+    prompt: "post-approval 500",
+    askDelayMs: 5_300,
+    timeoutSeconds: 5,
+  });
+  const started = Date.now();
+  const result = await promise;
+  assert.equal(askCalls.length, 1, "the ask was answered");
+  assert.ok(Date.now() - started >= 5_300, "the decision really took the full time");
+  assert.match(result.text, /Finished the long step/, "the turn completed after the slow decision");
+  assert.equal(result.cancelled, false);
+  await pool.disposeAll();
+});
+
+test("a second permission ask after a feedback rejection is cancelled without a new host prompt", async () => {
+  // A feedback rejection aborts the run, but the agent — still inside the
+  // cancel grace — may try a different action in the same session and ask
+  // again. The run is already dead: the client must cancel that second ask
+  // instead of opening a fresh host permission prompt nobody can act on.
+  const feedback = new Error("no — the test database, not prod");
+  feedback.name = "Tool.Error";
+  const { pool, askCalls, promise } = run("permission-postcancel", {
+    permission: "ask",
+    askError: feedback,
+  });
+  const result = await promise;
+  assert.equal(askCalls.length, 1, "the second ask never reached the host prompt");
+  assert.equal(result.stopReason, "permission_rejected", "the turn ended on the feedback");
+  assert.match(result.text, /test database/, "the feedback reached the model-facing text");
+  await pool.disposeAll();
 });

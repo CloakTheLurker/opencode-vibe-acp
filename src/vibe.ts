@@ -554,8 +554,10 @@ export async function decidePermission(
   // `call.title`, which is frequently absent.
   const labels = permissionLabels(allow);
   const streamed = call?.toolCallId ? toolTitle(call.toolCallId)?.title?.trim() : undefined;
+  // All three sources are agent-controlled; sanitize the wire title exactly
+  // like the labels and the streamed title (the other two already are).
   const rawTitle =
-    call?.title?.trim() ||
+    sanitize(call?.title ?? "").trim() ||
     labels[0] ||
     streamed ||
     (call?.toolCallId ? `tool ${call.toolCallId}` : undefined);
@@ -564,11 +566,15 @@ export async function decidePermission(
     // would be asking the user to approve a mystery. Decline it instead.
     return { outcome: "cancelled" };
   }
-  // Agent-controlled text becomes a permission resource: cap it.
+  // Agent-controlled text becomes a permission resource: cap it. (The bridge
+  // additionally strips glob metacharacters, so what the user approves is
+  // what the saved rule matches — never more.)
   const title = truncateForPrompt(rawTitle);
   const scope = grant
     ? `Approve for the rest of this Vibe session? ("${sanitize(grant.name ?? grant.optionId)}")`
     : "Approve once?";
+  let timer: NodeJS.Timeout | undefined;
+  let abortListener: (() => void) | undefined;
   try {
     // Bounded wait: the host's permission promise may never settle (closed
     // tab, user walked away). The deadline and an abort resolve as a cancel
@@ -576,47 +582,48 @@ export async function decidePermission(
     // settlement always wins the race, so a rejection with feedback still
     // rethrows into the outer catch. Without the bound the session's silence
     // window would stay paused forever, blinding the hang detector.
-    const askPromise = ask({
-      // The action title is the resource key: "always" must approve this
-      // kind of action for the session, not every action the agent may
-      // attempt. The heading goes in the message.
-      title,
-      message: [
-        "Vibe wants to act",
-        ...labels.map(truncateForPrompt),
-        scope,
-      ].join("\n\n"),
-    });
-    let timer: NodeJS.Timeout | undefined;
-    let abortListener: (() => void) | undefined;
-    try {
-      const approved = await new Promise<boolean>((resolve, reject) => {
-        let done = false;
-        const finish = (fn: () => void) => {
-          if (!done) {
-            done = true;
-            fn();
-          }
-        };
-        if (signal) {
-          abortListener = () => finish(() => resolve(false));
-          if (signal.aborted) finish(() => resolve(false));
-          else signal.addEventListener("abort", abortListener, { once: true });
+    //
+    // The abort listener and the deadline are armed BEFORE the host prompt is
+    // fired: a second request can arrive within the cancel grace after a
+    // feedback rejection already aborted the run, and opening a prompt for a
+    // dead run would leave a dialog nobody can act on.
+    const approved = await new Promise<boolean>((resolve, reject) => {
+      let finished = false;
+      const finish = (fn: () => void) => {
+        if (!finished) {
+          finished = true;
+          fn();
         }
-        timer = setTimeout(() => finish(() => resolve(false)), PERMISSION_ASK_DEADLINE_MS);
-        timer.unref?.();
+      };
+      if (signal) {
+        abortListener = () => finish(() => resolve(false));
+        if (signal.aborted) finish(() => resolve(false));
+        else signal.addEventListener("abort", abortListener, { once: true });
+      }
+      timer = setTimeout(() => finish(() => resolve(false)), PERMISSION_ASK_DEADLINE_MS);
+      timer.unref?.();
+      if (!finished) {
+        const askPromise = ask({
+          // The action title is the resource key: "always" must cover this
+          // action's pattern, not every action the agent may attempt. The
+          // bridge strips wildcard characters from it. The heading goes in
+          // the message.
+          title,
+          message: [
+            "Vibe wants to act",
+            ...labels.map(truncateForPrompt),
+            scope,
+          ].join("\n\n"),
+        });
         askPromise.then(
           (value) => finish(() => resolve(value)),
           (error) => finish(() => reject(error)),
         );
-      });
-      return approved && !signal?.aborted
-        ? { outcome: "selected", optionId: allow.optionId }
-        : { outcome: "cancelled" };
-    } finally {
-      if (timer) clearTimeout(timer);
-      if (signal && abortListener) signal.removeEventListener("abort", abortListener);
-    }
+      }
+    });
+    return approved && !signal?.aborted
+      ? { outcome: "selected", optionId: allow.optionId }
+      : { outcome: "cancelled" };
   } catch (error) {
     if (isPermissionRejectionWithFeedback(error)) {
       // The user rejected with a reason. It must reach the model, not be
@@ -626,6 +633,9 @@ export async function decidePermission(
     // Plain rejection: the user wants this action refused, and Vibe's own
     // policy decides what it does next (usually "provide an alternative").
     return { outcome: "cancelled" };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && abortListener) signal.removeEventListener("abort", abortListener);
   }
 }
 

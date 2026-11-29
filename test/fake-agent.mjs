@@ -12,20 +12,33 @@
  *   tool             a turn that runs one "bash" tool call
  *   tool-file        a turn that writes a marker file (the write_file case)
  *   permission       a turn that asks permission first, then answers
+ *   permission-park  asks permission, then goes silent past the turn budget
+ *   permission-postcancel asks, gets a feedback rejection, and (mid-cancel
+ *                    grace) asks permission a SECOND time for the session
  *   slow             a turn that sends updates every 150ms for ~2.4s
  *   coldstart        waits 800ms before answering session/new (cold start)
+ *   slowinit         waits 300ms before answering initialize (slow handshake)
  *   silent           receives a prompt and then says nothing (silence timeout)
  *   crash            exits right after receiving a prompt
  *   rpc-error        answers the prompt with a JSON-RPC error
  *   version-mismatch reports agent version 3.2.0 (compat gate)
+ *
+ * Permission modifiers (comma-separated, second argument):
+ *   no-title   the request carries only a toolCallId (the real wire shape)
+ *   no-labels  the options carry no required_permissions labels
+ *   no-session the request omits sessionId (off-spec; must be refused)
  */
 import { writeFileSync } from "node:fs";
 
 const behavior = process.argv[2] ?? "default";
-// Optional modifier for the permission behavior: "no-title" makes the agent
-// send the request with only a toolCallId (the shape the real vibe-acp 3.1.x
-// actually produces, since the ACP library drops null fields).
-const behaviorModifier = process.argv[3] ?? "";
+// Comma-separated modifiers for the permission behaviors, e.g.
+// "no-title,no-labels":
+//   no-title   the request carries only a toolCallId (the real wire shape,
+//              since the ACP library drops null fields)
+//   no-labels  the options carry no required_permissions labels, so the only
+//              name for the action is the streamed tool title
+//   no-session the request omits sessionId (off-spec; must be refused)
+const modifiers = new Set((process.argv[3] ?? "").split(",").filter(Boolean));
 let nextSession = 1;
 let nextPermissionId = 1000;
 const sessions = new Map();
@@ -61,6 +74,27 @@ function configOptions(modeValue) {
       ],
     },
   ];
+}
+
+// The standard permission option set. `no-labels` drops the
+// required_permissions labels so the action's only name is the streamed tool
+// title (exercising the client's streamed-title fallback at decision time);
+// `once-only` drops the session grant so the same pattern is asked twice.
+function permissionOptions({ noLabels = false, onceOnly = false } = {}) {
+  const options = [
+    { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+  ];
+  if (!onceOnly) {
+    options.push({
+      optionId: "allow_always",
+      name: "Allow for remainder of this session",
+      kind: "allow_always",
+      ...(noLabels ? {} : { _meta: { required_permissions: [{ label: "bash: git status" }] } }),
+    });
+    options.push({ optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" });
+  }
+  options.push({ optionId: "reject_once", name: "Deny", kind: "reject_once" });
+  return options;
 }
 
 function startTurn(id, sessionId, promptText) {
@@ -120,10 +154,14 @@ function runTurn(id, sessionId, promptText) {
     }
   };
 
-  const toolCall = (title, kind = "execute") => {
+  const toolCall = (title, kind = "execute", toolCallId) => {
     notifySessionUpdate(sessionId, {
       sessionUpdate: "tool_call",
-      toolCallId: `tc-${nextPermissionId + Math.floor(Math.random() * 10000)}`,
+      // A fixed id when given: the permission behaviors name the same tool in
+      // their tool_call update and their request_permission, the way the real
+      // agent does (the title is streamed before the ask, so the client's
+      // streamed-title fallback is live at decision time).
+      toolCallId: toolCallId ?? `tc-${nextPermissionId + Math.floor(Math.random() * 10000)}`,
       title,
       kind,
       status: "completed",
@@ -175,26 +213,21 @@ function runTurn(id, sessionId, promptText) {
       // on the wire); with the "no-title" modifier the fake matches that, so
       // the bridge must be able to name the action from the option labels.
       const toolCallRef =
-        behaviorModifier === "no-title"
+        modifiers.has("no-title")
           ? { toolCallId: "tc-perm-1" }
           : { toolCallId: "tc-perm-1", title: "bash: git status" };
-      const options = [
-        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-        {
-          optionId: "allow_always",
-          name: "Allow for remainder of this session",
-          kind: "allow_always",
-          _meta: { required_permissions: [{ label: "bash: git status" }] },
-        },
-        { optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" },
-        { optionId: "reject_once", name: "Deny", kind: "reject_once" },
-      ];
+      const options = permissionOptions({ noLabels: modifiers.has("no-labels") });
       const params = { sessionId, toolCall: toolCallRef, options };
-      if (behaviorModifier === "no-session") {
+      if (modifiers.has("no-session")) {
         // Off-spec: ACP makes sessionId required. The client must refuse the
         // request cleanly, and the turn must survive that refusal.
         delete params.sessionId;
       }
+      // The real agent publishes the tool (with its title) BEFORE asking
+      // permission — the ask is the tool's approval step. Emit the tool_call
+      // update first so the client's streamed-title fallback is live at
+      // decision time, as it is against the real agent.
+      toolCall("bash: git status", "execute", "tc-perm-1");
       send({ jsonrpc: "2.0", id: askId, method: "session/request_permission", params });
       answer.then((outcome) => {
         // The client's result is `{ outcome: { outcome, optionId } }`: the
@@ -208,7 +241,6 @@ function runTurn(id, sessionId, promptText) {
           setTimeout(() => doFinish("end_turn"), 20);
           return;
         }
-        toolCall("bash: git status");
         // Name the option the client selected so tests can assert which grant
         // the bridge picked (session-scoped, never the permanent one).
         say(`Selected ${selected}. Done.`);
@@ -225,6 +257,9 @@ function runTurn(id, sessionId, promptText) {
       const answer = new Promise((resolve) => {
         pendingPermissions.set(askId, resolve);
       });
+      // The real agent publishes the tool before asking permission; emit the
+      // tool_call update first, as in the "permission" behavior.
+      toolCall("bash: make test", "execute", "tc-perm-1");
       send({
         jsonrpc: "2.0",
         id: askId,
@@ -258,6 +293,107 @@ function runTurn(id, sessionId, promptText) {
       return;
     }
 
+    case "permission-park": {
+      // Asks permission, then stays SILENT past the turn budget no matter
+      // how long the user takes to decide. The absolute budget must be
+      // paused for the decision — the turn may not die on the budget while
+      // the user is still looking at the prompt.
+      const askId = nextPermissionId++;
+      const answer = new Promise((resolve) => {
+        pendingPermissions.set(askId, resolve);
+      });
+      toolCall("bash: make test", "execute", "tc-perm-1");
+      send({
+        jsonrpc: "2.0",
+        id: askId,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { toolCallId: "tc-perm-1", title: "bash: make test" },
+          options: permissionOptions(),
+        },
+      });
+      answer.then((outcome) => {
+        const inner = outcome?.outcome;
+        if (inner?.outcome !== "selected") {
+          say("Denied by the user; stopping.");
+          setTimeout(() => doFinish("end_turn"), 20);
+          return;
+        }
+        // Approved: the budget clock restarted when the answer landed, so the
+        // turn now has a fresh full budget. Use it, like a long real action.
+        // The length is steered from the prompt ("post-approval <ms>") so a
+        // test can size the post-approval step against a small turn budget.
+        const postMs = Number(promptText.match(/post-approval (\d+)/)?.[1] ?? 2_000);
+        setTimeout(() => {
+          say("Approved at last. Finished the long step. Done.");
+          doFinish();
+        }, postMs);
+      });
+      return;
+    }
+
+    case "permission-postcancel": {
+      // After a feedback rejection (which the client answers with "cancelled"
+      // and aborts the run), the agent — still within the cancel grace — tries
+      // a SECOND action in the same session and asks again. The client must
+      // cancel it without opening a fresh host permission prompt for a run
+      // that is already dead.
+      void (async () => {
+        const firstId = nextPermissionId++;
+        const first = new Promise((resolve) => {
+          pendingPermissions.set(firstId, resolve);
+        });
+        toolCall("bash: npm test", "execute", `tc-perm-${firstId}`);
+        send({
+          jsonrpc: "2.0",
+          id: firstId,
+          method: "session/request_permission",
+          params: {
+            sessionId,
+            toolCall: { toolCallId: `tc-perm-${firstId}`, title: "bash: npm test" },
+            options: permissionOptions({ noLabels: true }),
+          },
+        });
+        const answer1 = await first;
+        if (answer1?.outcome?.outcome === "selected") {
+          // Not the scenario under test (the test rejects with feedback);
+          // just finish normally.
+          say("Done.");
+          setTimeout(() => doFinish(), 20);
+          return;
+        }
+        // Refused (with feedback). Mid-turn, try a different action while the
+        // client's session/cancel is still in flight — a second ask for the
+        // same session.
+        setTimeout(() => {
+          const secondId = nextPermissionId++;
+          const second = new Promise((resolve) => {
+            pendingPermissions.set(secondId, resolve);
+          });
+          toolCall("bash: git status", "execute", `tc-perm-${secondId}`);
+          send({
+            jsonrpc: "2.0",
+            id: secondId,
+            method: "session/request_permission",
+            params: {
+              sessionId,
+              toolCall: { toolCallId: `tc-perm-${secondId}`, title: "bash: git status" },
+              options: permissionOptions({ noLabels: true }),
+            },
+          });
+          second.then(() => {
+            // Both asks cancelled. The client's session/cancel (sent when the
+            // feedback rejection aborted the run) ends the turn as cancelled;
+            // this is only a safety net in case that did not land.
+            say("Stopped after the refusal.");
+            setTimeout(() => doFinish("cancelled"), 20);
+          });
+        }, 30);
+      })();
+      return;
+    }
+
     case "permission-twice": {
       // Two actions, same pattern. A session-scoped grant on the first answer
       // is remembered per session (as real Vibe does), so the second action
@@ -265,7 +401,7 @@ function runTurn(id, sessionId, promptText) {
       void (async () => {
         const grantedPatterns = new Set();
         const permissionOptions =
-          behaviorModifier === "once-only"
+          modifiers.has("once-only")
             ? [
                 { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
                 { optionId: "reject_once", name: "Deny", kind: "reject_once" },
@@ -411,16 +547,21 @@ function handleMessage(message) {
   const { id, method, params } = message;
 
   if (method === "initialize") {
-    return result(id, {
-      protocolVersion: 1,
-      agentInfo: {
-        name: "vibe",
-        title: "Mistral Vibe",
-        version: behavior === "version-mismatch" ? "3.2.0" : "3.1.5",
-      },
-      agentCapabilities: { sessionCapabilities: { close: {} } },
-      authMethods: [{ id: "env-api-key", name: "MISTRAL_API_KEY" }],
-    });
+    const finish = () =>
+      result(id, {
+        protocolVersion: 1,
+        agentInfo: {
+          name: "vibe",
+          title: "Mistral Vibe",
+          version: behavior === "version-mismatch" ? "3.2.0" : "3.1.5",
+        },
+        agentCapabilities: { sessionCapabilities: { close: {} } },
+        authMethods: [{ id: "env-api-key", name: "MISTRAL_API_KEY" }],
+      });
+    // "slowinit" delays the handshake, so a pool creation can be observed
+    // in flight (e.g. racing a concurrent disposeAll).
+    if (behavior === "slowinit") return setTimeout(finish, 300);
+    return finish();
   }
 
   if (method === "session/new") {
@@ -452,7 +593,12 @@ function handleMessage(message) {
       const promptId = session.activePrompt;
       session.activePrompt = undefined;
       // A short grace, like the real agent, then a clean cancelled response.
-      setTimeout(() => result(promptId, { stopReason: "cancelled" }), 30);
+      // "permission-postcancel" holds it longer: the scenario under test is
+      // a second permission ask arriving while the prompt is still pending
+      // (the session still registered), which only happens if the cancel
+      // response has not ended the turn yet.
+      const grace = behavior === "permission-postcancel" ? 200 : 30;
+      setTimeout(() => result(promptId, { stopReason: "cancelled" }), grace);
     } else {
       // Cancel before the turn started: honor it for the next prompt on this
       // session, like the real agent does.

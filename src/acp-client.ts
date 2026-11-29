@@ -99,6 +99,15 @@ interface PendingRequest {
   silenceTimer?: NodeJS.Timeout;
   /** The "no update for N" budget, so a data event can restart the window. */
   silenceBudgetMs?: number;
+  /**
+   * The absolute deadline's remaining budget. While the request's session has
+   * a permission ask pending, the absolute timer is paused (the agent is
+   * waiting on the user, not hung); `deadlineMs` keeps the budget honest so
+   * the time spent waiting is not charged to it.
+   */
+  deadlineMs?: number;
+  /** When the current absolute timer was armed, so the pause can charge the elapsed slice. */
+  timerStartedAt?: number;
   abortGraceTimer?: NodeJS.Timeout;
   cleanup?: () => void;
   /** The ACP session this request belongs to; scopes the silence pause. */
@@ -388,11 +397,15 @@ export class AcpClient {
         fn();
       };
 
+      // The deadline is the turn budget, not a measure of the agent: while the
+      // session's user is deciding a permission ask, the agent is waiting, not
+      // hung, so the budget pauses with the silence window. (For a prompt the
+      // ask deadline is the same 15 minutes as the default budget — a slow-
+      // considered approval must not eat the whole turn.)
       if (timeoutMs > 0) {
-        pending.timer = setTimeout(() => {
-          settle(() => reject(new AcpTimeoutError(method, timeoutMs)));
-        }, timeoutMs);
-        pending.timer.unref?.();
+        pending.deadlineMs = timeoutMs;
+        const asks = options.sessionId ? this.permissionAsksBySession.get(options.sessionId) : 0;
+        if (!asks) this.armAbsolute(id, pending);
       }
 
       if (options.silenceMs && options.silenceMs > 0) {
@@ -413,8 +426,12 @@ export class AcpClient {
           // After cancellation starts, only the grace window should settle
           // this request: the absolute deadline and the silence timer can no
           // longer win the race, or a cancel would be reported as a hang.
+          // Both budgets are dropped too, so a permission ask that settles
+          // during the grace cannot re-arm either window.
           if (pending.timer) clearTimeout(pending.timer);
           pending.timer = undefined;
+          pending.timerStartedAt = undefined;
+          pending.deadlineMs = undefined;
           if (pending.silenceTimer) clearTimeout(pending.silenceTimer);
           pending.silenceTimer = undefined;
           pending.silenceBudgetMs = undefined;
@@ -548,6 +565,19 @@ export class AcpClient {
     pending.silenceTimer.unref?.();
   }
 
+  /** (Re)start one request's absolute deadline from its remaining budget. */
+  private armAbsolute(id: JsonRpcId, pending: PendingRequest): void {
+    const remaining = Math.max(1_000, pending.deadlineMs ?? 0);
+    pending.deadlineMs = remaining;
+    pending.timerStartedAt = Date.now();
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = setTimeout(() => {
+      this.clearPending(id, pending);
+      pending.reject(new AcpTimeoutError(pending.method, remaining));
+    }, remaining);
+    pending.timer.unref?.();
+  }
+
   private onLine(line: string): void {
     let message: Record<string, unknown>;
     try {
@@ -621,17 +651,30 @@ export class AcpClient {
     }
     // Pause the silence window of the asking session for the duration of the
     // ask: the agent is quiet by definition for that session while the user
-    // decides in the host UI, so that silence must not read as a hang. Only
-    // that session's windows are touched — the process may be actively
-    // running sibling turns whose watchdogs must keep working. The budget is
-    // kept so the window restarts from "now" when the ask settles.
+    // decides in the host UI, so that silence must not read as a hang. The
+    // absolute budget pauses with it (the agent is waiting on the user, not
+    // hung) — see `deadlineMs`. Only that session's windows are touched — the
+    // process may be actively running sibling turns whose watchdogs must keep
+    // working. The budgets are kept so both windows restart from "now" when
+    // the ask settles.
     const asks = this.permissionAsksBySession.get(request.sessionId) ?? 0;
     this.permissionAsksBySession.set(request.sessionId, asks + 1);
     if (asks === 0) {
       for (const [id, pending] of this.pending) {
-        if (pending.sessionId === request.sessionId && pending.silenceTimer) {
+        if (pending.sessionId !== request.sessionId) continue;
+        if (pending.silenceTimer) {
           clearTimeout(pending.silenceTimer);
           pending.silenceTimer = undefined;
+        }
+        if (pending.timer) {
+          // The remaining budget, so the wait is not charged to the turn.
+          pending.deadlineMs = Math.max(
+            1_000,
+            (pending.deadlineMs ?? 0) - (Date.now() - (pending.timerStartedAt ?? Date.now())),
+          );
+          pending.timerStartedAt = undefined;
+          clearTimeout(pending.timer);
+          pending.timer = undefined;
         }
       }
     }
@@ -642,15 +685,20 @@ export class AcpClient {
       outcome = { outcome: "cancelled" };
     } finally {
       const now = (this.permissionAsksBySession.get(request.sessionId) ?? 1) - 1;
-      if (now <= 0) this.permissionAsksBySession.delete(request.sessionId);
-      else this.permissionAsksBySession.set(request.sessionId, now);
-      // The ask is decided: restart the session's silence window from now,
-      // so the time the user spent deciding does not count against the agent,
-      // but a real hang after the answer is still caught.
-      for (const [id, pending] of this.pending) {
-        if (pending.silenceBudgetMs && pending.sessionId === request.sessionId) {
-          this.armSilence(id, pending);
+      if (now <= 0) {
+        this.permissionAsksBySession.delete(request.sessionId);
+        // The session's LAST ask is decided: restart its silence window and
+        // absolute deadline from now, so the time the user spent deciding
+        // does not count against the agent, but a real hang after the answer
+        // is still caught. While another ask of the session is still pending
+        // the windows stay paused; that ask's settle re-arms them.
+        for (const [id, pending] of this.pending) {
+          if (pending.sessionId !== request.sessionId) continue;
+          if (pending.silenceBudgetMs) this.armSilence(id, pending);
+          if (pending.deadlineMs) this.armAbsolute(id, pending);
         }
+      } else {
+        this.permissionAsksBySession.set(request.sessionId, now);
       }
     }
     this.respond(id, { outcome });
@@ -681,6 +729,8 @@ export class AcpClient {
     pending.timer = undefined;
     pending.silenceTimer = undefined;
     pending.abortGraceTimer = undefined;
+    pending.deadlineMs = undefined;
+    pending.timerStartedAt = undefined;
     pending.cleanup = undefined;
   }
 

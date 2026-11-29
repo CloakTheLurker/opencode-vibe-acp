@@ -245,6 +245,15 @@ export class VibeAgentPool {
     Promise<{ client: AcpClient; init: AcpInitializeResult; entry: Entry }>
   >();
   private sweepTimer?: NodeJS.Timeout;
+  /**
+   * Set by `disposeAll` before it tears anything down. `acquire` checks it
+   * first: a turn that starts while the plugin is unloading would spawn a
+   * process nobody reaps (the sweep timer is already cleared and the pool is
+   * being dropped), and its registry row would outlive the crash: the next
+   * startup's orphan sweep sees the server pid still alive and keeps the row
+   * forever, so the 160-280 MB process becomes a permanent orphan.
+   */
+  private closed = false;
   private readonly options: PoolOptions;
   /**
    * This server instance's registry file (per-instance name; empty for
@@ -289,6 +298,11 @@ export class VibeAgentPool {
    * instead of each spawning a process.
    */
   async acquire(cwd: string): Promise<AcquiredAgent> {
+    if (this.closed) {
+      // The plugin is unloading (or already unloaded): starting another agent
+      // would spawn a process the teardown has no way to see and reap.
+      throw new Error("vibe: the pool is shutting down; retry the call in a fresh session");
+    }
     this.sweep();
     const key = resolvePath(cwd);
     const existing = this.entries.get(key);
@@ -307,10 +321,11 @@ export class VibeAgentPool {
     }
 
     const creation = (async (): Promise<{ client: AcpClient; init: AcpInitializeResult; entry: Entry }> => {
-      if (this.entries.size >= this.maxProcesses) this.evictLru();
-
-      const client = this.spawn(key);
+      let client: AcpClient | undefined;
       try {
+        if (this.entries.size >= this.maxProcesses) this.evictLru();
+
+        client = this.spawn(key);
         let init: AcpInitializeResult;
         try {
           init = await client.initialize({
@@ -345,15 +360,26 @@ export class VibeAgentPool {
         this.register(client.pid, key);
         this.entries.set(key, entry);
         this.creating.delete(key);
+        if (this.closed) {
+          // The plugin was unloaded between the spawn and this line: disposeAll
+          // captured its key list before this entry existed, so it will never
+          // see it. Tear the entry down here, or the process (and its registry
+          // row) outlives the unload as an unowned orphan.
+          this.entries.delete(key);
+          this.unregister(client.pid);
+          await client.dispose().catch(() => undefined);
+          throw new Error("vibe: the pool is shutting down; retry the call in a fresh session");
+        }
         return { client, init, entry };
       } catch (error) {
-        // EVERY failure path (spawn ENOENT, handshake timeout, version gate,
-        // or anything unexpected): drop the in-flight creation and kill the
-        // half-created process, so a later acquire starts fresh instead of
-        // awaiting a promise that is already dead — which would otherwise
-        // wedge this cwd for the server's lifetime and leak the process.
+        // EVERY failure path (eviction, spawn ENOENT, handshake timeout,
+        // version gate, or anything unexpected): drop the in-flight creation
+        // and kill the half-created process, so a later acquire starts fresh
+        // instead of awaiting a promise that is already dead — which would
+        // otherwise wedge this cwd for the server's lifetime and leak the
+        // process.
         this.creating.delete(key);
-        await client.dispose().catch(() => undefined);
+        if (client) await client.dispose().catch(() => undefined);
         throw error;
       }
     })();
@@ -435,6 +461,10 @@ export class VibeAgentPool {
 
   /** Tear down every warm process; called on plugin unload. */
   async disposeAll(): Promise<void> {
+    if (this.closed) return;
+    // Fence BEFORE the first await: anything that calls acquire after this
+    // point must fail, not spawn a process the teardown cannot see.
+    this.closed = true;
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;
@@ -444,10 +474,11 @@ export class VibeAgentPool {
     this.sessionHandlers.clear();
     // We are unloading; our rows were dropped by each teardown's unregister,
     // so the file is (or should be) empty. No blanket delete: an acquire that
-    // lands between the teardowns and here has a LIVE process and a fresh
-    // row that must survive, and deleting our file would wipe it — leaving
-    // that process an unregistered orphan. A stale file is inert: its rows
-    // are kept (server alive) until our crash, then swept like any other.
+    // landed before the fence has a LIVE process and a fresh row that must
+    // survive (the fence only stops NEW spawns), and deleting our file would
+    // wipe it — leaving that process an unregistered orphan. A stale file is
+    // inert: its rows are kept (server alive) until our crash, then swept
+    // like any other.
   }
 
   /** Number of warm processes, for diagnostics. */

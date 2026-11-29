@@ -51,13 +51,18 @@ classifier run calls it judges safe and holds back risky ones; auto-approve is f
 environments only.
 
 permission: how Vibe's permission requests are answered — ask (default; shown as a normal
-permission prompt: approve once / for this kind of action in this session / always), approve (no
-prompt), deny (refuse every request). deny only refuses requests; it does NOT make the session
-read-only, because Vibe's own policy may still act without asking. Use OS-level isolation for hard
-boundaries. An unanswered prompt is auto-cancelled after 15 minutes. If a request is rejected WITH
-a reason (a deny rule, or typed feedback), the Vibe turn ends and the reason comes back to you as
-the result (stopReason "permission_rejected") — take it into account and act on it. A plain
-rejection only cancels that one request; Vibe may continue its own way.
+permission prompt: approve once / always / reject), approve (no prompt), deny (refuse every
+request). What is approved is the action Vibe named (its tool title, wildcard characters
+stripped, so a saved rule cannot match more than the user saw). Two scopes to know: the grant
+sent to Vibe is the session-scoped one (never the permanent one that rewrites
+~/.vibe/config.toml), while OpenCode's "always" additionally saves the exact action pattern
+as a durable project-level allow rule (review or remove it in the permission settings). deny
+only refuses requests; it does NOT make the session read-only, because Vibe's own policy may
+still act without asking. Use OS-level isolation for hard boundaries. An unanswered prompt is
+auto-cancelled after 15 minutes. If a request is rejected WITH a reason (a deny rule, or typed
+feedback), the Vibe turn ends and the reason comes back to you as the result (stopReason
+"permission_rejected") — take it into account and act on it. A plain rejection only cancels
+that one request; Vibe may continue its own way.
 
 Anything not covered by mode/permission (bash allow/deny lists, outside_workdir, trusted folders,
 model) comes from ~/.vibe/config.toml.
@@ -222,26 +227,44 @@ export default Plugin.define({
 /**
  * Bridge one Vibe permission request to OpenCode's permission UI.
  *
- * The mapped action is custom (`vibe`) with a pattern over Vibe's tool title,
- * because Vibe's permission model does not line up with OpenCode's
- * `bash`/`edit` rules. Unmatched rules resolve to `ask`, so the prompt UI
- * still works. "Always allow" stores the pattern for this session (OpenCode's
- * session-scoped approval) and never touches `~/.vibe/config.toml`: the
- * corresponding Vibe option selected is the session-scoped grant, never the
- * permanent one.
+ * The mapped action is custom (`vibe`) with a resource built from Vibe's
+ * action title, because Vibe's permission model does not line up with
+ * OpenCode's `bash`/`edit` rules. The title is agent-controlled and is made
+ * LITERAL (glob metacharacters stripped) before it becomes the resource:
+ * OpenCode's saved allow-rules are pattern-matched, and Vibe's own labels
+ * legitimately carry wildcards ("npm test *"). Without this, an
+ * attacker-influenced title could save a grant wider than what the user
+ * approved. Unmatched rules resolve to `ask`, so the prompt UI still works.
+ * "Always" saves that (literal) pattern as a durable project rule on the
+ * OpenCode side; the Vibe grant the bridge selects is the session-scoped
+ * one, never the permanent variant that rewrites `~/.vibe/config.toml`.
  *
  * A rejection *with feedback* (a deny rule, or the user typing a reason)
  * rejects `assert` with a `Tool.Error`; that is rethrown so the run ends and
  * the model reads the reason. A plain rejection returns false, which cancels
  * this request and lets Vibe take a different approach.
  */
+export function vibeResource(title: string): string {
+  // Literalize: OpenCode's saved allow-rules are pattern-matched with * and ?,
+  // and Vibe's own labels legitimately carry wildcards ("npm test *"). Strip
+  // them so the saved rule matches only the string the user saw and approved,
+  // never a wider pattern. Only the real wildcards are stripped, so the
+  // saved rule stays as close to the displayed title as possible.
+  const literal = title.replace(/[*?]/g, "").trim();
+  // A title of pure wildcards would leave an empty literal; falling back to
+  // the raw title would save a match-everything rule, so use a placeholder
+  // that matches nothing — such an action is always asked about, never
+  // pre-approved.
+  return `vibe: ${literal || "(unnamed action)"}`;
+}
+
 async function askViaPermission(
   ctx: PluginContext,
   context: { sessionID: string; agent: string; messageID: string; id: string },
   title: string,
   message: string,
 ): Promise<boolean> {
-  const resource = `vibe: ${title}`;
+  const resource = vibeResource(title);
   try {
     await ctx.permission.assert({
       sessionID: context.sessionID,

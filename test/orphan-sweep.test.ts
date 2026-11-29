@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
 
 import { VibeAgentPool } from "../src/pool.ts";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const FAKE_AGENT = join(here, "fake-agent.mjs");
 
 const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-orphan-"));
 test.after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -50,8 +54,12 @@ function waitExit(child: ChildProcess, ms: number): Promise<boolean> {
  */
 test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", async (t) => {
   const regDir = mkdtempSync(join(scratch, "reg-"));
+  const savedRegDir = process.env.VIBE_ACP_REGISTRY_DIR;
   process.env.VIBE_ACP_REGISTRY_DIR = regDir;
-  t.after(() => delete process.env.VIBE_ACP_REGISTRY_DIR);
+  t.after(() => {
+    if (savedRegDir === undefined) delete process.env.VIBE_ACP_REGISTRY_DIR;
+    else process.env.VIBE_ACP_REGISTRY_DIR = savedRegDir;
+  });
 
   const dead = await deadPid();
 
@@ -103,4 +111,79 @@ test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", asyn
   assert.equal(alive(vibe.pid), false, "the dead server's vibe-acp was reaped");
   assert.equal(alive(other.pid), true, "a non-vibe process at a stale pid was spared");
   other.kill("SIGKILL");
+});
+
+test("orphan sweep: a row registered during the sweep survives it", async (t) => {
+  // The round-2 registry race, regression-tested: the startup sweep reads the
+  // dead server's file, then this server registers its own process while the
+  // sweep is still in its `ps` calls. The sweep must delete only the dead
+  // rows from the foreign file and leave this server's own file (and its live
+  // row) untouched.
+  const regDir = mkdtempSync(join(scratch, "reg-2-"));
+  const savedRegDir = process.env.VIBE_ACP_REGISTRY_DIR;
+  process.env.VIBE_ACP_REGISTRY_DIR = regDir;
+  t.after(() => {
+    if (savedRegDir === undefined) delete process.env.VIBE_ACP_REGISTRY_DIR;
+    else process.env.VIBE_ACP_REGISTRY_DIR = savedRegDir;
+  });
+
+  const dead = await deadPid();
+  const other = spawn("sleep", ["120"], { cwd: scratch, stdio: "ignore", detached: true });
+  await new Promise<void>((resolve) => {
+    other.once("spawn", () => resolve());
+    other.once("error", () => resolve());
+  });
+  if (!other.pid) {
+    t.skip("could not spawn a stand-in process");
+    return;
+  }
+  t.after(() => {
+    try {
+      other.kill("SIGKILL");
+    } catch {
+      // already dead
+    }
+  });
+
+  // One dead-server row in the foreign file; the sweep will visit it.
+  writeFileSync(
+    join(regDir, `pids.${dead}.json`),
+    JSON.stringify({
+      [String(other.pid)]: { pid: other.pid, serverPid: dead, cwd: scratch, createdAt: Date.now() },
+    }),
+  );
+
+  // Constructing the pool starts the sweep (after the first tick) and, via
+  // acquire, registers this server's own process into its own file. A scripted
+  // fake agent keeps the spawn light; its command line is irrelevant here
+  // (the sweep only ever visits files that already existed at its readdir).
+  const pool = new VibeAgentPool({
+    command: "node",
+    args: [FAKE_AGENT, "default"],
+  });
+  const acquired = await pool.acquire(scratch);
+  const ownPid = acquired.client.pid;
+  t.after(() => void pool.disposeAll());
+  if (!ownPid) throw new Error("the pool did not spawn a process");
+
+  // Wait for the sweep to finish with the dead server's file (rows removed →
+  // file deleted when empty).
+  const deadline = Date.now() + 5000;
+  while (existsSync(join(regDir, `pids.${dead}.json`)) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(
+    !existsSync(join(regDir, `pids.${dead}.json`)),
+    "the dead server's rows were removed (file deleted when empty)",
+  );
+
+  // This server's own file still carries its live row — the sweep never
+  // clobbered a row written during its own run.
+  const ownFiles = readdirSync(regDir).filter((name) =>
+    new RegExp(`^pids\\.${process.pid}-[0-9a-f]{6}\\.json$`).test(name),
+  );
+  assert.equal(ownFiles.length, 1, "this server has exactly one registry file");
+  const own = JSON.parse(readFileSync(join(regDir, ownFiles[0]!), "utf8"));
+  assert.equal(own[String(ownPid)]?.pid, ownPid, "the live row written during the sweep survived");
+  acquired.release();
 });

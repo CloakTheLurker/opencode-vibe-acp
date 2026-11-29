@@ -160,7 +160,7 @@ export async function readVibeBudget(command?: string): Promise<VibeBudget> {
     // null is "unknown", not a number — dropping it keeps the readout honest.
     if (budget.usagePercent === undefined && budget.initialBudget === undefined) {
       if (!budget.error && !budget.plan && !budget.resetAt) {
-        budget.error = "the billing API returned no usable budget fields";
+        budget.error = "The billing API returned no usable budget fields";
       }
     }
     return budget;
