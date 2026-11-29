@@ -1,7 +1,12 @@
 import { Plugin } from "@opencode/plugin";
 
+/** The plugin's setup context (an alias so the deep Parameters<> reads once). */
+type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
+
 import { VibeAgentPool, type VibeMode, type VibePermission } from "./src/pool.ts";
+import { budgetFacingText, readVibeBudget } from "./src/budget.ts";
 import {
+  clampTimeoutSeconds,
   modelFacingText,
   runVibeTask,
   VibeAcpError,
@@ -56,12 +61,18 @@ model) comes from ~/.vibe/config.toml.
 Returns: the final message plus a structured summary (tool count, files touched, applied mode,
 usage, duration). The final text is capped at 60k characters; a truncation flag is set when it is.`;
 
+const BUDGET_TOOL_DESCRIPTION = `Read the monthly Mistral Vibe Code allowance: the plan name, how much of the allowance is used
+(percentage and initial budget), the reset date, and whether pay-as-you-go overflow is on.
+
+Use this when the user asks how much Vibe budget is left, why a vibe run failed with "Vibe budget
+exhausted", or whether they should hold work for the next reset. Read-only: one billing lookup, no
+tokens spent, no config changes. Vibe's own sign-in is used; nothing is written.`;
+
 export default Plugin.define({
   id: "vibe",
   async setup(ctx) {
     const opts = ctx.options ?? {};
     const pool = new VibeAgentPool({
-      cwd: ctx.location.directory,
       command: typeof opts.command === "string" ? opts.command : process.env.VIBE_ACP_BIN,
       maxProcesses: typeof opts.maxProcesses === "number" ? opts.maxProcesses : undefined,
       idleMs: typeof opts.idleMs === "number" ? opts.idleMs : undefined,
@@ -114,10 +125,13 @@ export default Plugin.define({
         options: { codemode: true },
         async execute(rawInput, context) {
           const input = rawInput as VibeToolInput;
+          if (typeof input?.prompt !== "string" || !input.prompt.trim()) {
+            throw new VibeAcpError("vibe: prompt is required and must be a non-empty string.");
+          }
           const sessionCwd = await resolveSessionCwd(ctx, context.sessionID, input.cwd);
           const mode = (input.mode as VibeMode | undefined) ?? DEFAULT_MODE;
           const permission = (input.permission as VibePermission | undefined) ?? DEFAULT_PERMISSION;
-          const timeoutSeconds = clampSeconds(input.timeoutSeconds);
+          const timeoutSeconds = clampTimeoutSeconds(input.timeoutSeconds);
 
           if (permission === "ask" && context.automation) {
             // Nobody is present in an automation: an "ask" prompt can never be
@@ -143,8 +157,10 @@ export default Plugin.define({
                     askViaPermission(ctx, context, title, message)
                 : undefined,
             onProgress: (progress) => {
-              // Coalesced upstream: stage changes plus ~1/s.
-              void context.progress({ status: progress.status });
+              // Coalesced upstream: stage changes plus ~1/s. The call may
+              // already be interrupted by the time this lands; a late
+              // rejection must not surface as an unhandled rejection.
+              context.progress({ status: progress.status }).catch(() => undefined);
             },
           });
 
@@ -168,13 +184,33 @@ export default Plugin.define({
           };
         },
       });
+
+      editor.add({
+        name: "vibe_budget",
+        description: BUDGET_TOOL_DESCRIPTION,
+        input: {
+          type: "object",
+          additionalProperties: false,
+          properties: {},
+        },
+        options: { codemode: true },
+        async execute() {
+          const budget = await readVibeBudget(
+            typeof opts.command === "string" ? opts.command : process.env.VIBE_ACP_BIN,
+          );
+          return {
+            content: [{ type: "text", text: budgetFacingText(budget) }],
+            metadata: { complete: true, budget },
+          };
+        },
+      });
     });
 
     // Teardown on unload: kill the warm processes (group kill, so their
-    // children go too) and drop this server's registry rows.
-    return () => {
-      void pool.disposeAll();
-    };
+    // children go too) and drop this server's registry rows. Return the
+    // promise so a server that awaits cleanups can complete the
+    // SIGTERM→SIGKILL ladder deterministically.
+    return () => pool.disposeAll();
   },
 });
 
@@ -188,9 +224,14 @@ export default Plugin.define({
  * session-scoped approval) and never touches `~/.vibe/config.toml`: the
  * corresponding Vibe option selected is the session-scoped grant, never the
  * permanent one.
+ *
+ * A rejection *with feedback* (a deny rule, or the user typing a reason)
+ * rejects `assert` with a `Tool.Error`; that is rethrown so the run ends and
+ * the model reads the reason. A plain rejection returns false, which cancels
+ * this request and lets Vibe take a different approach.
  */
 async function askViaPermission(
-  ctx: Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0],
+  ctx: PluginContext,
   context: { sessionID: string; agent: string; messageID: string; id: string },
   title: string,
   message: string,
@@ -207,16 +248,20 @@ async function askViaPermission(
       metadata: { vibe: { title, message } },
     });
     return true;
-  } catch {
-    // Deny rule or user rejection: cancel the Vibe request. A rejection that
-    // carries feedback ends the current step; let it propagate, which cancels
-    // the turn rather than silently continuing.
+  } catch (error) {
+    if (error instanceof Error && error.name === "Tool.Error") {
+      // Deny rule or rejection with feedback: the reason must reach the model.
+      // Rethrow it; runVibeTask turns it into an aborted turn whose result
+      // carries the text.
+      throw error;
+    }
+    // Plain rejection or an infrastructure failure: refuse this action.
     return false;
   }
 }
 
 async function resolveSessionCwd(
-  ctx: Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0],
+  ctx: PluginContext,
   sessionID: string,
   requested: string | undefined,
 ): Promise<string> {
@@ -231,7 +276,7 @@ async function resolveSessionCwd(
 }
 
 async function sessionDirectory(
-  ctx: Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0],
+  ctx: PluginContext,
   sessionID: string,
 ): Promise<string> {
   try {
@@ -244,9 +289,4 @@ async function sessionDirectory(
     // Session lookup failed; fall through to the plugin's location.
   }
   return ctx.location.directory;
-}
-
-function clampSeconds(seconds: number | undefined): number {
-  if (seconds === undefined || !Number.isFinite(seconds)) return DEFAULT_TIMEOUT_SECONDS;
-  return Math.min(3600, Math.max(5, Math.round(seconds)));
 }

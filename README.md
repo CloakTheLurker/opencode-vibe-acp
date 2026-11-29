@@ -16,8 +16,7 @@ Client identity is irrelevant to billing per Mistral's confirmation; what counts
 
 ## Requirements
 
-- OpenCode v2 with the shared plugin server.
-- Node ≥ 22 on the server's `PATH` (OpenCode runs plugins with its own runtime).
+- OpenCode v2 with the shared plugin server. The plugin source is TypeScript that OpenCode loads with its own runtime; nothing here spawns `node` itself (the child is `vibe-acp`, a Python script).
 - Mistral Vibe installed, so `vibe-acp` is on `PATH`:
 
   ```bash
@@ -32,7 +31,12 @@ Client identity is irrelevant to billing per Mistral's confirmation; what counts
 
 ## Install
 
-The plugin is a local directory. Point OpenCode at it:
+The plugin is a local directory. Install its one dependency first (the `@opencode/plugin` SDK is resolved from the plugin's own `node_modules`), then point OpenCode at it:
+
+```bash
+cd opencode-vibe-acp
+npm install
+```
 
 ```jsonc
 // .opencode/opencode.jsonc  (project) or ~/.config/opencode/opencode.jsonc (global)
@@ -59,7 +63,7 @@ or copy the folder into `.opencode/plugins/vibe-acp/`, which loads automatically
 }
 ```
 
-Config changes apply live; no restart needed.
+Config changes to `opencode.jsonc` are picked up by the OpenCode server's plugin watcher; a restart is the reliable way to apply them.
 
 ## Use
 
@@ -84,6 +88,19 @@ Config changes apply live; no restart needed.
 There is deliberately **no** per-call `model` / `thinking` input: ACP exposes no session-scoped model option, and Vibe's only session option is `mode`. Setting model or thinking goes through Vibe's config mutation, which **persists** to `~/.vibe/config.toml` and would clobber your CLI defaults. Vibe runs on its config default.
 
 The pending call reports what Vibe is doing — `starting vibe-acp`, `thinking`, `replying`, `running: <tool>`, and `… (silent 12s)` when nothing has arrived for a while. The final result is the reply plus a structured summary (tool count, files touched, applied mode, usage, duration); the final text is capped at 60k characters with a `truncated` flag.
+
+### `vibe_budget` — the monthly allowance
+
+A second tool with no inputs: it reads the monthly Vibe Code allowance from Mistral's billing API (plan, percentage used, initial budget, reset date, pay-as-you-go) and returns it as text, e.g.
+
+```text
+plan: EDU
+Vibe allowance: 100.0% of 127.5
+resets: 2026-12-01T00:00:00Z
+pay-as-you-go: off
+```
+
+Use it to answer "how much Vibe budget is left?" or to explain a `Vibe budget exhausted` error. It is read-only, costs no tokens, and runs the lookup inside Vibe's own venv, so your sign-in is resolved by Vibe's credential stack and never touches this plugin.
 
 ## Permissions: four layers
 
@@ -114,12 +131,12 @@ Tip: point `[utility_models] smart_approve` at a small fast model — each class
 
 ## Lifecycle
 
-- One warm `vibe-acp` per working directory, reused across calls while idle (each process is 160-280 MB RSS, so the pool is small and LRU, default cap 2).
+- One warm `vibe-acp` per working directory, reused across calls while idle (each process is 160-280 MB RSS, so the pool is small and LRU, default cap 2). Each ACP session is closed when its turn ends, so the warm process does not accumulate session history.
 - Per-process active-prompt refcount: one call's cancel or idle expiry never kills a sibling call on the same process.
-- A prompt settles on process exit or a "no update for N" **silence** timeout (default 120s) — never by waiting out `timeoutSeconds` on a hung agent.
+- A prompt settles on process exit or a "no update for N" **silence** timeout (default 120s) — never by waiting out `timeoutSeconds` on a hung agent. The silence window is paused while you are answering a permission prompt, so a slow decision is not read as a hang.
 - Each agent runs in its own process group; teardown is a group kill. On plugin unload every warm process is killed.
-- A startup sweep reaps `vibe-acp` children left by a crashed OpenCode server, using an on-disk pid registry (`~/.local/share/opencode-vibe-acp/pids.json`). A `vibe-acp` you started by hand never appears in that registry and is never touched.
-- Cancelling during the ~6.5s cold start reports **cancelled**, not timed out.
+- A startup sweep reaps `vibe-acp` children left by a crashed OpenCode server, using an on-disk pid registry (`~/.local/share/opencode-vibe-acp/pids.json`). It verifies each recorded pid still looks like a `vibe-acp` before killing, so a recycled pid now owned by an unrelated process is dropped from the registry but spared. A `vibe-acp` you started by hand never appears in that registry and is never touched.
+- Cancelling during the ~6.5s cold start, or late in a quiet stretch, reports **cancelled**, not timed out.
 
 ## Development
 
@@ -130,7 +147,7 @@ npm test               # offline, against test/fake-agent.mjs — no tokens spen
 npm run test:live      # real vibe-acp: a few minimal turns, spends Vibe allowance
 ```
 
-The offline suite drives a scripted ACP agent (`test/fake-agent.mjs`) that can misbehave on purpose — unparsable frames, a dying process, a hung prompt, an unknown version, permission requests — so transport failures are covered without touching Mistral.
+The offline suite drives a scripted ACP agent (`test/fake-agent.mjs`) that can misbehave on purpose — unparsable frames, a dying process, a hung prompt, an unknown version, and permission requests in the exact wire shape the real agent produces (including the no-`title` case) — so transport and permission failures are covered without touching Mistral.
 
 `test:live` costs a few turns and needs a trusted Vibe directory:
 
@@ -143,13 +160,17 @@ It verifies the three load-bearing facts from the plan: version handshake, strea
 ### Layout
 
 ```
-index.ts          Plugin entry: registers the `vibe` tool, permission bridge, cleanup
-src/protocol.ts   ACP surface: methods, payload types, version gate
-src/acp-client.ts JSON-RPC client over stdio: spawn, handshake, sessions, cancel, silence
-src/pool.ts       Warm process pool: LRU, refcount, idle teardown, pid registry, sweep
-src/vibe.ts       Turn orchestration: streaming, progress, permission policy, result
-test/fake-agent.mjs  Scripted ACP agent for the offline suite
-test/vibe.test.ts    Test matrix (10 cases) + unit checks
+index.ts            Plugin entry: registers the vibe + vibe_budget tools, permission bridge, cleanup
+src/protocol.ts     ACP surface: methods, payload types, version gate, rejection type
+src/acp-client.ts   JSON-RPC client over stdio: spawn, handshake, sessions, cancel, silence, frame cap
+src/pool.ts         Warm process pool: LRU, refcount, idle teardown, pid registry, safe orphan sweep
+src/vibe.ts         Turn orchestration: streaming, progress, permission policy, result
+src/budget.ts       Read the monthly Vibe allowance through Vibe's own billing stack
+scripts/vibe-budget.py  One-line JSON reader that runs inside Vibe's venv
+test/fake-agent.mjs  Scripted ACP agent for the offline suite (incl. the no-title wire shape)
+test/vibe.test.ts    Test matrix + permission-flow + unit checks
+test/budget.test.ts  Budget reader + formatter checks (offline, stubbed interpreter)
+test/orphan-sweep.test.ts  Reaps a real dead-server vibe-acp, spares a recycled pid
 test/live-smoke.ts   Live checks against real vibe-acp
 ```
 
