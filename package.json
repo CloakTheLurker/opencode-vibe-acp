@@ -1,0 +1,30 @@
+{
+  "name": "opencode-vibe-acp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode plugin that delegates self-contained coding tasks to Mistral Vibe's own agent over ACP (vibe-acp), so the work stays on the Vibe allowance.",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": [
+    "index.ts",
+    "src"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit --pretty false",
+    "test": "node --test --import ./test/ts-node-loader.mjs test/*.test.ts",
+    "test:live": "node --import ./test/ts-node-loader.mjs test/live-smoke.ts"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.4",
+    "typescript": "^5.9.3"
+  }
+}
