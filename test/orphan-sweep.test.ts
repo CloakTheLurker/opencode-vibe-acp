@@ -65,7 +65,17 @@ test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", asyn
 
   // (a) a real vibe-acp, if available on PATH. Spawn can fail asynchronously
   // (ENOENT) — race the error event so the advertised skip path is reachable.
+  // t.after is the safety net: the sweep is the thing under test, so if it
+  // fails (or the run is interrupted) the detached agent must still be
+  // killed, not left orphaned (each is ~200 MB).
   const vibe = spawn("vibe-acp", [], { cwd: scratch, stdio: "ignore", detached: true });
+  t.after(() => {
+    try {
+      vibe.kill("SIGKILL");
+    } catch {
+      // already dead (the happy path)
+    }
+  });
   const vibeStarted = await new Promise<boolean>((resolve) => {
     vibe.once("spawn", () => resolve(true));
     vibe.once("error", () => resolve(false));
@@ -104,6 +114,9 @@ test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", asyn
   const pool = new VibeAgentPool({});
 
   await Promise.all([waitExit(vibe, 4000), waitExit(other, 200)]);
+  // Awaiting the teardown (not fire-and-forget) is also the regression guard
+  // for the round-5 ordering change: the registry row is dropped only AFTER
+  // the process is dead, so a crash mid-dispose leaves a reapable record.
   await pool.disposeAll();
 
   // Give the kills a beat to take effect before asserting.
@@ -163,7 +176,13 @@ test("orphan sweep: a row registered during the sweep survives it", async (t) =>
   });
   const acquired = await pool.acquire(scratch);
   const ownPid = acquired.client.pid;
-  t.after(() => void pool.disposeAll());
+  t.after(async () => {
+    // Awaited (not fire-and-forget): with the row dropped only after the
+    // process is dead, an unawaited teardown could leave the test's own row
+    // behind — which the next startup sweep would then treat as a live
+    // server's row (this pid is alive) and keep.
+    await pool.disposeAll();
+  });
   if (!ownPid) throw new Error("the pool did not spawn a process");
 
   // Wait for the sweep to finish with the dead server's file (rows removed →

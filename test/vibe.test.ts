@@ -6,7 +6,8 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { VibeAgentPool, type VibeMode, type VibePermission } from "../src/pool.ts";
-import { runVibeTask, VibeAcpError, pathFromTitle, decidePermission, type PermissionAsk } from "../src/vibe.ts";
+import { runVibeTask, VibeAcpError, pathFromTitle, decidePermission, explainTurnError, type PermissionAsk } from "../src/vibe.ts";
+import { AcpError } from "../src/acp-client.ts";
 import { isCompatibleAgentVersion, parseSemver, type AcpPermissionRequest } from "../src/protocol.ts";
 import { vibeResource, askViaPermission, resolveSessionCwd } from "../index.ts";
 
@@ -462,6 +463,21 @@ test("isCompatibleAgentVersion: 3.1.x yes, others no", () => {
   assert.equal(isCompatibleAgentVersion("3.0.4"), false);
   assert.equal(isCompatibleAgentVersion(undefined), false);
   assert.deepEqual(parseSemver("3.1.5"), [3, 1, 5]);
+});
+
+test("a budget-exhausted error is made actionable (points at vibe_budget)", () => {
+  // The agent answers a turn with its own "Vibe budget exhausted" when the
+  // monthly allowance is spent (verified live at 100% budget). The model must
+  // get an actionable message, not the bare line: check the allowance with
+  // vibe_budget, hold for the reset, or split the work.
+  const err = new AcpError("Vibe budget exhausted.");
+  const translated = explainTurnError(err, 0);
+  assert.ok(translated instanceof VibeAcpError);
+  assert.match(translated.message, /budget exhausted/i);
+  assert.match(translated.message, /vibe_budget/, "points at the budget tool");
+  assert.match(translated.message, /reset/i, "mentions the reset");
+  // A different exhaustion phrasing from the agent is caught the same way.
+  assert.match(explainTurnError(new AcpError("Error: quota exceeded for this plan"), 0).message, /vibe_budget/);
 });
 
 test("pathFromTitle: pulls the path out of edit/write titles only", () => {

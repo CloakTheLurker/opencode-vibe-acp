@@ -370,10 +370,12 @@ export class VibeAgentPool {
           // The plugin was unloaded between the spawn and this line: disposeAll
           // captured its key list before this entry existed, so it will never
           // see it. Tear the entry down here, or the process (and its registry
-          // row) outlives the unload as an unowned orphan.
+          // row) outlives the unload as an unowned orphan. Dispose BEFORE
+          // unregister so a crash mid-teardown leaves the row (and thus a
+          // reapable record) rather than an unowned live process.
           this.entries.delete(key);
-          this.unregister(client.pid);
           await client.dispose().catch(() => undefined);
+          this.unregister(client.pid);
           throw new Error("vibe: the pool is shutting down; retry the call in a fresh session");
         }
         return { client, init, entry };
@@ -539,8 +541,14 @@ export class VibeAgentPool {
       entry.idleTimer = undefined;
     }
     this.entries.delete(key);
-    this.unregister(entry.client.pid);
+    // Dispose FIRST, then unregister: the registry row is the proof a
+    // crashed process can still be reaped at the next startup. If we dropped
+    // the row before the process was actually dead, a process that survived
+    // the kill ladder (or whose exit we raced) would be an unowned orphan
+    // that no sweep can find. (Clean exits are covered by the exit handler
+    // and the 60 s sweep, which also unregister.)
     await entry.client.dispose();
+    this.unregister(entry.client.pid);
   }
 
   private evictLru(): void {

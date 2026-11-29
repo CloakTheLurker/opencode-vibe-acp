@@ -799,6 +799,17 @@ export function explainTurnError(
     );
   }
   const message = error instanceof Error ? error.message : String(error);
+  // The agent's own "budget exhausted" answer: make it actionable — point at
+  // the vibe_budget tool (plan, % used, reset date, pay-as-you-go) rather than
+  // leaving the model guessing whether to retry, split, or wait.
+  if (/budget\s+exhausted|insufficient\s+(quota|budget)|quota\s+exceeded|out\s+of\s+(quota|budget|credits)/i.test(message)) {
+    return new VibeAcpError(
+      `${message} This is Vibe's monthly allowance, not this session's. ` +
+        "Call the vibe_budget tool for the plan, how much is used, the reset date, and whether " +
+        "pay-as-you-go overflow is on. Hold the work for the reset, split it into smaller steps, " +
+        "or (if pay-as-you-go is enabled) confirm with the user before retrying.",
+    );
+  }
   if (/ENOENT|not found/i.test(message)) {
     return new VibeAcpError(
       `vibe-acp is not installed or not on PATH (${message}). Install Mistral Vibe ` +
