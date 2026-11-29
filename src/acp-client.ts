@@ -101,6 +101,8 @@ interface PendingRequest {
   silenceBudgetMs?: number;
   abortGraceTimer?: NodeJS.Timeout;
   cleanup?: () => void;
+  /** The ACP session this request belongs to; scopes the silence pause. */
+  sessionId?: string;
 }
 interface RequestOptions {
   signal?: AbortSignal;
@@ -115,6 +117,8 @@ interface RequestOptions {
   /** Notification sent to the agent when `signal` aborts (e.g. session/cancel). */
   cancelMethod?: string;
   cancelParams?: Record<string, unknown>;
+  /** The session this request belongs to (scopes the permission-ask silence pause). */
+  sessionId?: string;
 }
 
 function formatDuration(ms: number): string {
@@ -178,11 +182,14 @@ export class AcpClient {
   private disposed = false;
   private exited = false;
   /**
-   * How many permission asks are being decided right now. While one is, the
-   * agent is quiet by definition (it is waiting for the user in the host UI),
-   * so the silence window must not count that as a hang.
+   * How many permission asks per ACP session are being decided right now.
+   * While one is, that session's agent turn is quiet by definition (waiting
+   * for the user in the host UI), so its silence window must not count that
+   * as a hang. Keyed by session on purpose: one shared process serves several
+   * sessions, and a user who walks away from one prompt must not pause the
+   * hang detector of the other turns running on the same process.
    */
-  private permissionAsksPending = 0;
+  private readonly permissionAsksBySession = new Map<string, number>();
 
   constructor(options: AcpClientOptions) {
     this.options = {
@@ -230,11 +237,18 @@ export class AcpClient {
       });
       this.child.once("exit", (code, signal) => {
         this.exited = true;
+        // A self-inflicted exit (we ended stdin during dispose) is a plugin
+        // teardown, not an agent bug: say so, because "retry the call" is the
+        // actionable part.
         this.settleAll(
-          new AcpError(
-            `agent exited before answering (code ${code ?? "null"}, signal ${signal ?? "none"})` +
-              this.describeStderr(),
-          ),
+          this.disposed
+            ? new AcpError(
+                "vibe-acp was shut down (idle reclaim, plugin reload, or an earlier failure); retry the call",
+              )
+            : new AcpError(
+                `agent exited before answering (code ${code ?? "null"}, signal ${signal ?? "none"})` +
+                  this.describeStderr(),
+              ),
         );
         this.options.onExit?.(code, signal);
         resolve();
@@ -326,6 +340,7 @@ export class AcpClient {
         silenceMs: options.silenceMs,
         cancelMethod: AGENT_METHODS.cancel,
         cancelParams: { sessionId },
+        sessionId,
       },
     );
   }
@@ -365,6 +380,7 @@ export class AcpClient {
         method,
         resolve: resolve as (value: unknown) => void,
         reject,
+        sessionId: options.sessionId,
       };
 
       const settle = (fn: () => void) => {
@@ -497,13 +513,14 @@ export class AcpClient {
 
     // Any bytes from the agent are life: restart the silence window of every
     // in-flight request that has one, so a long but chatty turn never looks
-    // like a hang. While a permission ask is pending the agent is quiet by
-    // design (the user is deciding in the host UI), so the window is paused.
-    if (this.permissionAsksPending === 0) {
-      for (const [id, pending] of this.pending) {
-        if (pending.silenceBudgetMs) {
-          this.armSilence(id, pending);
-        }
+    // like a hang. While that session has a permission ask pending the agent
+    // is quiet by design (the user is deciding in the host UI), so the window
+    // is paused — for that session only, so a stuck ask cannot blind the
+    // watchdog of a sibling turn on the same process.
+    for (const [id, pending] of this.pending) {
+      if (pending.silenceBudgetMs) {
+        const asks = pending.sessionId ? this.permissionAsksBySession.get(pending.sessionId) : 0;
+        if (!asks) this.armSilence(id, pending);
       }
     }
 
@@ -588,35 +605,44 @@ export class AcpClient {
     }
 
     let outcome: AcpPermissionOutcome = { outcome: "cancelled" };
-    this.permissionAsksPending += 1;
-    // Pause the silence window for the duration of the ask: the agent is
-    // quiet by definition while the user decides in the host UI, so that
-    // silence must not read as a hang. The budget is kept so the window is
-    // restarted from "now" when the ask settles.
-    if (this.permissionAsksPending === 1) {
+    const request = params as AcpPermissionRequest;
+    // Pause the silence window of the asking session for the duration of the
+    // ask: the agent is quiet by definition for that session while the user
+    // decides in the host UI, so that silence must not read as a hang. Only
+    // that session's windows are touched — the process may be actively
+    // running sibling turns whose watchdogs must keep working. The budget is
+    // kept so the window restarts from "now" when the ask settles.
+    const asks = request.sessionId
+      ? this.permissionAsksBySession.get(request.sessionId) ?? 0
+      : [...this.permissionAsksBySession.values()].reduce((a, b) => a + b, 0);
+    if (request.sessionId) this.permissionAsksBySession.set(request.sessionId, asks + 1);
+    if (asks === 0) {
       for (const [id, pending] of this.pending) {
-        if (pending.silenceTimer) {
-          clearTimeout(pending.silenceTimer);
-          pending.silenceTimer = undefined;
+        if (request.sessionId ? pending.sessionId === request.sessionId : true) {
+          if (pending.silenceTimer) {
+            clearTimeout(pending.silenceTimer);
+            pending.silenceTimer = undefined;
+          }
         }
       }
     }
     try {
-      const request = params as AcpPermissionRequest;
       outcome = (await this.options.onPermissionRequest?.(request)) ?? outcome;
     } catch {
       // A failing policy must cancel, never hang the agent.
       outcome = { outcome: "cancelled" };
     } finally {
-      this.permissionAsksPending = Math.max(0, this.permissionAsksPending - 1);
-      if (this.permissionAsksPending === 0) {
-        // The ask is decided: restart the silence window from now, so the
-        // time the user spent deciding does not count against the agent, but
-        // a real hang after the answer is still caught.
-        for (const [id, pending] of this.pending) {
-          if (pending.silenceBudgetMs) {
-            this.armSilence(id, pending);
-          }
+      if (request.sessionId) {
+        const now = (this.permissionAsksBySession.get(request.sessionId) ?? 1) - 1;
+        if (now <= 0) this.permissionAsksBySession.delete(request.sessionId);
+        else this.permissionAsksBySession.set(request.sessionId, now);
+      }
+      // The ask is decided: restart the session's silence window from now,
+      // so the time the user spent deciding does not count against the agent,
+      // but a real hang after the answer is still caught.
+      for (const [id, pending] of this.pending) {
+        if (pending.silenceBudgetMs && (!request.sessionId || pending.sessionId === request.sessionId)) {
+          this.armSilence(id, pending);
         }
       }
     }

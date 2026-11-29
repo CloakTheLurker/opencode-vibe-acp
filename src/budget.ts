@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { existsSync, readlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, readlinkSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -29,14 +29,27 @@ export interface VibeBudget {
  *
  * Resolution order:
  *   1. `VIBE_PYTHON` (explicit override),
- *   2. the `vibe-acp` binary on PATH, following symlinks to its venv,
- *   3. the default uv tools location under $HOME.
+ *   2. the configured binary (`command` / `VIBE_ACP_BIN` / `vibe-acp`) on
+ *      PATH, following the symlink chain to its venv,
+ *   3. if that found nothing (e.g. the configured binary is a wrapper
+ *      without a venv of its own): the same search for the plain
+ *      `vibe-acp` name,
+ *   4. the default uv tools location under $HOME.
  */
 export function resolveVibePython(command?: string): string | undefined {
   if (process.env.VIBE_PYTHON?.trim()) return process.env.VIBE_PYTHON.trim();
 
+  const configured = command?.trim() || process.env.VIBE_ACP_BIN?.trim();
+  const names = configured && configured !== "vibe-acp" ? [configured, "vibe-acp"] : ["vibe-acp"];
+  for (const binary of names) {
+    const found = resolveVibePythonForBinary(binary);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function resolveVibePythonForBinary(binary: string): string | undefined {
   const candidates: string[] = [];
-  const binary = command?.trim() || process.env.VIBE_ACP_BIN?.trim() || "vibe-acp";
   const pathDirs = (process.env.PATH ?? "").split(":");
   for (const dir of pathDirs) {
     if (dir) candidates.push(join(dir, binary));
@@ -46,17 +59,29 @@ export function resolveVibePython(command?: string): string | undefined {
   );
 
   for (const candidate of candidates) {
-    let target = candidate;
     try {
-      if (existsSync(candidate)) target = readlinkSync(candidate);
-    } catch {
-      // Not a symlink (or unreadable): the path itself is the target.
-    }
-    try {
+      if (!existsSync(candidate)) continue;
+      let target: string = candidate;
+      // Follow the whole chain, but only while the path is a symlink: a
+      // plain script file has no link to chase, and its directory still
+      // holds the venv's python.
+      let hops = 0;
+      for (;;) {
+        let next: string;
+        try {
+          if (!lstatSync(target).isSymbolicLink()) break;
+          next = readlinkSync(target);
+        } catch {
+          break;
+        }
+        if (!next || hops++ > 16) break;
+        target = isAbsolute(next) ? next : join(dirname(target), next);
+      }
+      if (!isAbsolute(target)) continue;
       const python = join(dirname(target), "python");
       if (existsSync(python)) return python;
     } catch {
-      // Skip this candidate.
+      // Unreadable: skip this candidate.
     }
   }
   return undefined;
@@ -80,6 +105,7 @@ export async function readVibeBudget(command?: string): Promise<VibeBudget> {
   }
 
   let stdout: string;
+  let stderr = "";
   try {
     const result = await execFileAsync(python, [script], {
       timeout: 30_000,
@@ -88,8 +114,16 @@ export async function readVibeBudget(command?: string): Promise<VibeBudget> {
     });
     stdout = result.stdout;
   } catch (error) {
+    // A failure here is out-of-script (broken venv, missing import, crash):
+    // the Python traceback on stderr is the actionable part, so surface it.
+    // It is never a credential — the reader only prints billing numbers.
+    const err = error as NodeJS.ErrnoException & { stderr?: string };
+    const detail =
+      typeof err.stderr === "string" && err.stderr.trim()
+        ? `\n--- python stderr ---\n${err.stderr.trim().slice(-600)}`
+        : "";
     const message = error instanceof Error ? error.message : String(error);
-    throw new VibeAcpError(`vibe_budget: billing lookup failed: ${message}`);
+    throw new VibeAcpError(`vibe_budget: billing lookup failed: ${message}${detail}`);
   }
 
   const line = stdout
@@ -98,17 +132,40 @@ export async function readVibeBudget(command?: string): Promise<VibeBudget> {
     .filter(Boolean)
     .pop();
   if (!line) {
-    throw new VibeAcpError("vibe_budget: the billing reader returned no output.");
+    const detail = stderr.trim() ? `\n--- python stderr ---\n${stderr.trim().slice(-600)}` : "";
+    throw new VibeAcpError(`vibe_budget: the billing reader returned no output.${detail}`);
   }
   try {
-    const parsed = JSON.parse(line) as VibeBudget;
+    const parsed = JSON.parse(line) as Record<string, unknown>;
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       throw new Error("not an object");
     }
-    return parsed;
-  } catch {
+    const budget: VibeBudget = {
+      plan: typeof parsed.plan === "string" ? parsed.plan : undefined,
+      paygEnabled: typeof parsed.paygEnabled === "boolean" ? parsed.paygEnabled : null,
+      usagePercent: isFiniteNumber(parsed.usagePercent) ? parsed.usagePercent : undefined,
+      initialBudget: isFiniteNumber(parsed.initialBudget) ? parsed.initialBudget : undefined,
+      resetAt: typeof parsed.resetAt === "string" ? parsed.resetAt : undefined,
+      budgetPaygEnabled:
+        typeof parsed.budgetPaygEnabled === "boolean" ? parsed.budgetPaygEnabled : null,
+      error: typeof parsed.error === "string" ? parsed.error : undefined,
+    };
+    // The API can report a partial budget (nulls while provisioning); a
+    // null is "unknown", not a number — dropping it keeps the readout honest.
+    if (budget.usagePercent === undefined && budget.initialBudget === undefined) {
+      if (!budget.error && !budget.plan && !budget.resetAt) {
+        budget.error = "the billing API returned no usable budget fields";
+      }
+    }
+    return budget;
+  } catch (error) {
+    if (error instanceof VibeAcpError) throw error;
     throw new VibeAcpError(`vibe_budget: the billing reader returned non-JSON output.`);
   }
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
 }
 
 /**

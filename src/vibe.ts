@@ -31,6 +31,21 @@ const PROGRESS_INTERVAL_MS = 1_000;
 const SILENCE_MS = 120_000;
 /** Control-request budget (session/new, set_config_option). */
 const CONTROL_TIMEOUT_MS = 30_000;
+/**
+ * How long the run waits for the user to answer a permission prompt. The
+ * host's assert promise can never settle (closed tab, walked away); while it
+ * is pending the agent waits for our answer and the session's hang detector
+ * is paused. The deadline cancels just that request — Vibe decides what to do
+ * next — and a run abort ends the wait immediately.
+ */
+const PERMISSION_ASK_DEADLINE_MS = 15 * 60 * 1000;
+/**
+ * The distinct-title list is bounded: a 3600 s auto-approve turn with many
+ * distinct commands must not grow an unbounded array that gets copied into
+ * every progress report and echoed into the model-facing result. The true
+ * count is kept separately; the list keeps the most recent titles.
+ */
+const TOOL_CALLS_LIMIT = 200;
 
 // Which grants last for this session only. Vibe sends `allow_always` (one
 // requirement pattern), `allow_session_exact`, and
@@ -137,7 +152,9 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
   let thoughts = 0;
   let stage: VibeStage = "starting";
   let usage: AcpUsage | undefined;
+  const toolCallsSeen = new Set<string>();
   const toolCalls: string[] = [];
+  let toolCallCount = 0;
   const filesTouched = new Set<string>();
   const toolTitles = new Map<string, { title: string; kind?: string }>();
   let lastProgressAt = 0;
@@ -210,7 +227,13 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
       }
       stage = "tools";
       lastUpdateAt = Date.now();
-      if (title && !toolCalls.includes(title)) {
+      if (title && !toolCallsSeen.has(title)) {
+        toolCallsSeen.add(title);
+        toolCallCount += 1;
+        if (toolCalls.length >= TOOL_CALLS_LIMIT) {
+          // Drop the oldest entry; the count above stays true.
+          toolCalls.shift();
+        }
         toolCalls.push(title);
         const path = pathFromTitle(update.kind, title);
         if (path) filesTouched.add(path);
@@ -271,7 +294,7 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
   try {
     // Already cancelled: report it without starting an agent just to kill it.
     if (options.signal?.aborted) {
-      return cancelledResult({ text, toolCalls, usage, thoughts, stage, lastUpdateAt, sessionId, agent, modeApplied, startedAt, truncated: textTruncated, cwd: options.cwd, stopReason: "cancelled", toolCount: toolCalls.length, filesTouched });
+      return cancelledResult({ text, toolCalls, usage, thoughts, stage, lastUpdateAt, sessionId, agent, modeApplied, startedAt, truncated: textTruncated, cwd: options.cwd, stopReason: "cancelled", toolCount: toolCallCount, filesTouched });
     }
 
     const acquired = await options.pool.acquire(options.cwd);
@@ -352,7 +375,7 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
     return {
       text: text.trim(),
       truncated: textTruncated,
-      toolCount: toolCalls.length,
+      toolCount: toolCallCount,
       toolCalls,
       filesTouched: [...filesTouched],
       mode: modeApplied,
@@ -386,7 +409,7 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
         truncated: textTruncated,
         cwd: options.cwd,
         stopReason: "cancelled",
-        toolCount: toolCalls.length,
+        toolCount: toolCallCount,
         filesTouched,
       });
     }
@@ -541,13 +564,46 @@ export async function decidePermission(
     ? `Approve for the rest of this Vibe session? ("${sanitize(grant.name ?? grant.optionId)}")`
     : "Approve once?";
   try {
-    const approved = await ask({
+    // Bounded wait: the host's permission promise may never settle (closed
+    // tab, user walked away). The deadline and an abort resolve as a cancel
+    // of THIS request — Vibe decides what to do next. The ask's own
+    // settlement always wins the race, so a rejection with feedback still
+    // rethrows into the outer catch. Without the bound the session's silence
+    // window would stay paused forever, blinding the hang detector.
+    const askPromise = ask({
       title: "Vibe wants to act",
       message: [truncateForPrompt(title), ...labels.map(truncateForPrompt), scope].join("\n\n"),
     });
-    return approved && !signal?.aborted
-      ? { outcome: "selected", optionId: allow.optionId }
-      : { outcome: "cancelled" };
+    let timer: NodeJS.Timeout | undefined;
+    let abortListener: (() => void) | undefined;
+    try {
+      const approved = await new Promise<boolean>((resolve, reject) => {
+        let done = false;
+        const finish = (fn: () => void) => {
+          if (!done) {
+            done = true;
+            fn();
+          }
+        };
+        if (signal) {
+          abortListener = () => finish(() => resolve(false));
+          if (signal.aborted) finish(() => resolve(false));
+          else signal.addEventListener("abort", abortListener, { once: true });
+        }
+        timer = setTimeout(() => finish(() => resolve(false)), PERMISSION_ASK_DEADLINE_MS);
+        timer.unref?.();
+        askPromise.then(
+          (value) => finish(() => resolve(value)),
+          (error) => finish(() => reject(error)),
+        );
+      });
+      return approved && !signal?.aborted
+        ? { outcome: "selected", optionId: allow.optionId }
+        : { outcome: "cancelled" };
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && abortListener) signal.removeEventListener("abort", abortListener);
+    }
   } catch (error) {
     if (isPermissionRejectionWithFeedback(error)) {
       // The user rejected with a reason. It must reach the model, not be

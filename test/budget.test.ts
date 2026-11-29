@@ -203,3 +203,156 @@ test("readVibeBudget: non-JSON output is a VibeAcpError", async () => {
 function mkdirBin(dir: string): void {
   mkdirSync(dir, { recursive: true });
 }
+
+test("resolveVibePython: a wrapper command falls back to the standard venv", () => {
+  // The plugin's `command` (or VIBE_ACP_BIN) may point at a wrapper without a
+  // venv of its own. The interpreter lookup must then fall back to the plain
+  // `vibe-acp` install rather than failing.
+  const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
+  try {
+    const bin = join(scratch, "bin");
+    mkdirBin(bin);
+    writeFileSync(join(bin, "my-vibe-wrapper"), "#!/usr/bin/env sh\n", { mode: 0o755 });
+    const toolBin = join(scratch, "uv-tools", "mistral-vibe", "bin");
+    mkdirBin(toolBin);
+    writeFileSync(join(toolBin, "vibe-acp"), "#!/usr/bin/env sh\n", { mode: 0o755 });
+    writeFileSync(join(toolBin, "python"), "#!/usr/bin/env sh\n", { mode: 0o755 });
+
+    const savedPath = process.env.PATH;
+    const savedOverride = process.env.VIBE_PYTHON;
+    process.env.PATH = `${bin}:${savedPath ?? ""}`;
+    delete process.env.VIBE_PYTHON;
+    try {
+      // The wrapper is on PATH but has no python next to it; the standard
+      // install (found via the default uv tools dir layout is NOT used here,
+      // so put it on PATH too).
+      process.env.PATH = `${toolBin}:${bin}:${savedPath ?? ""}`;
+      assert.equal(resolveVibePython("my-vibe-wrapper"), join(toolBin, "python"));
+    } finally {
+      process.env.PATH = savedPath;
+      if (savedOverride !== undefined) process.env.VIBE_PYTHON = savedOverride;
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("resolveVibePython: follows a multi-hop symlink chain", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
+  try {
+    const toolBin = join(scratch, "uv-tools", "mistral-vibe", "bin");
+    mkdirBin(toolBin);
+    writeFileSync(join(toolBin, "vibe-acp"), "#!/usr/bin/env sh\n", { mode: 0o755 });
+    writeFileSync(join(toolBin, "python"), "#!/usr/bin/env sh\n", { mode: 0o755 });
+    // Relative chain: link1 -> link2 -> the real binary.
+    const link1 = join(scratch, "link1");
+    const link2 = join(scratch, "link2");
+    mkdirBin(link1);
+    mkdirBin(link2);
+    symlinkSync(join(toolBin, "vibe-acp"), join(link2, "vibe-acp"));
+    symlinkSync("../link2/vibe-acp", join(link1, "vibe-acp"));
+
+    const savedPath = process.env.PATH;
+    const savedOverride = process.env.VIBE_PYTHON;
+    process.env.PATH = `${link1}:${savedPath ?? ""}`;
+    delete process.env.VIBE_PYTHON;
+    try {
+      assert.equal(resolveVibePython(), join(toolBin, "python"));
+    } finally {
+      process.env.PATH = savedPath;
+      if (savedOverride !== undefined) process.env.VIBE_PYTHON = savedOverride;
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("readVibeBudget: null billing fields do not crash the readout", async () => {
+  // The API can report a partial budget (nulls while provisioning). The
+  // parser must drop them as "unknown" and the text must render what remains
+  // instead of throwing on null.toFixed().
+  const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
+  try {
+    const stub = join(scratch, "python");
+    writeFileSync(
+      stub,
+      "#!/usr/bin/env sh\n" +
+        "echo '{\"plan\": \"EDU\", \"usagePercent\": null, \"initialBudget\": null}'\n",
+      { mode: 0o755 },
+    );
+    const savedOverride = process.env.VIBE_PYTHON;
+    process.env.VIBE_PYTHON = stub;
+    try {
+      const budget = await readVibeBudget();
+      assert.equal(budget.plan, "EDU");
+      assert.equal(budget.usagePercent, undefined);
+      assert.equal(budget.initialBudget, undefined);
+      // The readout renders the plan and does not crash on the nulls.
+      const text = budgetFacingText(budget);
+      assert.match(text, /plan: EDU/);
+      assert.doesNotMatch(text, /Vibe allowance:/);
+    } finally {
+      if (savedOverride === undefined) delete process.env.VIBE_PYTHON;
+      else process.env.VIBE_PYTHON = savedOverride;
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("readVibeBudget: an all-null budget degrades to an honest error line", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
+  try {
+    const stub = join(scratch, "python");
+    writeFileSync(
+      stub,
+      "#!/usr/bin/env sh\necho '{\"usagePercent\": null, \"initialBudget\": null}'\n",
+      { mode: 0o755 },
+    );
+    const savedOverride = process.env.VIBE_PYTHON;
+    process.env.VIBE_PYTHON = stub;
+    try {
+      const budget = await readVibeBudget();
+      assert.match(budget.error ?? "", /no usable budget fields/);
+      assert.match(budgetFacingText(budget), /Vibe budget: .*/);
+    } finally {
+      if (savedOverride === undefined) delete process.env.VIBE_PYTHON;
+      else process.env.VIBE_PYTHON = savedOverride;
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("readVibeBudget: a crashed interpreter surfaces its stderr", async () => {
+  // A broken venv dies before main() runs: no stdout, traceback on stderr,
+  // exit 1. The actionable part of that traceback must land in the error.
+  const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
+  try {
+    const stub = join(scratch, "python");
+    writeFileSync(
+      stub,
+      "#!/usr/bin/env sh\n" +
+        "echo 'Traceback (most recent call last):' >&2\n" +
+        "echo \"ImportError: cannot import name 'bootstrap_vibe_home'\" >&2\n" +
+        "exit 1\n",
+      { mode: 0o755 },
+    );
+    const savedOverride = process.env.VIBE_PYTHON;
+    process.env.VIBE_PYTHON = stub;
+    try {
+      await assert.rejects(
+        () => readVibeBudget(),
+        (error: unknown) =>
+          error instanceof VibeAcpError &&
+          /billing lookup failed/.test(error.message) &&
+          /bootstrap_vibe_home/.test(error.message),
+      );
+    } finally {
+      if (savedOverride === undefined) delete process.env.VIBE_PYTHON;
+      else process.env.VIBE_PYTHON = savedOverride;
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

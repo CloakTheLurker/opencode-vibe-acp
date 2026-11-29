@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
@@ -70,14 +70,21 @@ export interface PoolOptions {
 }
 
 /**
- * Where the pid registry lives. A registry entry is proof that a given
- * `vibe-acp` process was spawned by this plugin for a given server, which is
- * what the startup sweep needs to reap orphans without ever touching a
- * process the user started by hand.
+ * Where the pid registry lives. One file per OpenCode server pid: a server
+ * only ever reads and writes its own file, so two servers (or the startup
+ * sweep and a concurrent register on the same server) can never clobber each
+ * other's rows through a read-modify-write race. A registry entry is proof
+ * that a given `vibe-acp` process was spawned by this plugin for a given
+ * server, which is what the startup sweep needs to reap orphans without ever
+ * touching a process the user started by hand.
  */
 export function registryPath(): string {
   const base = process.env.VIBE_ACP_REGISTRY_DIR || join(homedir(), ".local", "share", "opencode-vibe-acp");
-  return join(base, "pids.json");
+  return join(base, `pids.${process.pid}.json`);
+}
+
+function registryDir(): string {
+  return dirname(registryPath());
 }
 
 interface RegistryRecord {
@@ -87,9 +94,9 @@ interface RegistryRecord {
   createdAt: number;
 }
 
-function readRegistry(): Record<string, RegistryRecord> {
+function readRegistryFile(path: string): Record<string, RegistryRecord> {
   try {
-    const raw = readFileSync(registryPath(), "utf8");
+    const raw = readFileSync(path, "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     // The file is user-writable; validate every field that later reaches
@@ -117,8 +124,11 @@ function readRegistry(): Record<string, RegistryRecord> {
   }
 }
 
-function writeRegistry(records: Record<string, RegistryRecord>): void {
-  const path = registryPath();
+function writeRegistryFile(path: string, records: Record<string, RegistryRecord>): void {
+  if (Object.keys(records).length === 0) {
+    rmSync(path, { force: true });
+    return;
+  }
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp.${process.pid}`;
   writeFileSync(tmp, JSON.stringify(records, null, 2));
@@ -129,6 +139,26 @@ function writeRegistry(records: Record<string, RegistryRecord>): void {
     renameSync(tmp, path);
   } catch {
     rmSync(tmp, { force: true });
+  }
+}
+
+function readRegistry(): Record<string, RegistryRecord> {
+  return readRegistryFile(registryPath());
+}
+
+function writeRegistry(records: Record<string, RegistryRecord>): void {
+  writeRegistryFile(registryPath(), records);
+}
+
+/** Every registry file in the directory, this server's and other servers'. */
+function registryFiles(): string[] {
+  try {
+    const dir = registryDir();
+    return readdirSync(dir)
+      .filter((name) => /^pids\.\d+\.json$/.test(name))
+      .map((name) => join(dir, name));
+  } catch {
+    return [];
   }
 }
 
@@ -154,6 +184,13 @@ function pidAlive(pid: number): boolean {
 function isVibeProcess(pid: number): Promise<boolean> {
   if (!Number.isInteger(pid) || pid <= 1) return Promise.resolve(false);
   return new Promise((resolve) => {
+    let done = false;
+    const finish = (value: boolean) => {
+      if (!done) {
+        done = true;
+        resolve(value);
+      }
+    };
     const child = spawn("ps", ["-o", "command=", "-p", String(pid)], {
       stdio: ["ignore", "pipe", "ignore"],
     });
@@ -161,10 +198,20 @@ function isVibeProcess(pid: number): Promise<boolean> {
     child.stdout.on("data", (chunk) => {
       out += chunk;
     });
-    child.on("error", () => resolve(false));
+    child.on("error", () => {
+      child.kill("SIGKILL");
+      finish(false);
+    });
+    // A wedged `ps` must not strand the startup sweep: kill it and fail safe.
+    const watchdog = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(false);
+    }, 5_000);
+    watchdog.unref?.();
     // 'close' passes (code, signal) — the command line comes from stdout.
     child.on("close", (code) => {
-      resolve(code === 0 && /vibe[\s-]acp|vibe_acp|acp\.entrypoint|mistral_vibe/i.test(out));
+      clearTimeout(watchdog);
+      finish(code === 0 && /vibe[\s-]acp|vibe_acp|acp\.entrypoint|mistral_vibe/i.test(out));
     });
   });
 }
@@ -378,17 +425,10 @@ export class VibeAgentPool {
     const keys = [...this.entries.keys()];
     await Promise.all(keys.map((key) => this.teardown(key, this.entries.get(key)!)));
     this.sessionHandlers.clear();
-    // We are unloading; drop every registry row this server owns so nothing
-    // looks orphaned to the next startup.
+    // We are unloading; drop our registry file so nothing of ours looks
+    // orphaned to the next startup. Other servers' files are not ours to touch.
     if (!this.options.ephemeral) {
-      const records = readRegistry();
-      const mine = Object.fromEntries(
-        Object.entries(records).filter(([, record]) => record.serverPid === process.pid),
-      );
-      const rest = Object.fromEntries(
-        Object.entries(records).filter(([, record]) => record.serverPid !== process.pid),
-      );
-      writeRegistry(rest);
+      rmSync(registryPath(), { force: true });
     }
   }
 
@@ -468,30 +508,40 @@ export class VibeAgentPool {
    * Reap `vibe-acp` processes whose owning OpenCode server crashed or was
    * killed before its cleanup ran.
    *
-   * The pid registry is the only source of truth. A record names the agent
-   * pid and the server pid that spawned it. A record is actionable when the
-   * owning server is dead *and* the agent pid is still alive *and* the
-   * process at that pid still looks like a `vibe-acp` (guarding against a
-   * recycled pid now belonging to an unrelated process). Records whose server
-   * is dead are always garbage-collected. A `vibe-acp` the user started by
-   * hand never appears in the registry and is never touched.
+   * Each server owns one registry file (its own pid in the name), and a
+   * server only ever reads/writes that file, so no two servers interleave a
+   * read-modify-write on shared rows. This sweep visits the OTHER servers'
+   * files. A record is actionable when the owning server is dead, the agent
+   * pid is still alive, and the process at that pid still looks like a
+   * `vibe-acp` (guarding against a recycled pid now belonging to an unrelated
+   * process). Every dead row is deleted from its file right away (with a
+   * fresh read per deletion), so a row written after the sweep's initial read
+   * — e.g. by a server that started milliseconds earlier — survives. A
+   * `vibe-acp` the user started by hand never appears in the registry and is
+   * never touched.
    */
   private async sweepOrphansAtStartup(): Promise<void> {
-    const records = readRegistry();
-    let changed = false;
-    const keep: Record<string, RegistryRecord> = {};
-    for (const [key, record] of Object.entries(records)) {
-      if (!pidAlive(record.serverPid)) {
-        changed = true; // the owning server is gone: drop the row
-        // The agent may have outlived the crash. Only kill it when we can
-        // still prove it is one of ours.
+    for (const file of registryFiles()) {
+      if (file === registryPath()) continue; // our own file: we manage its lifetime
+      const records = readRegistryFile(file);
+      for (const [key, record] of Object.entries(records)) {
+        if (pidAlive(record.serverPid)) continue; // that server is alive; it owns the row
+        // The owning server is gone: the row is garbage, and the agent may
+        // have outlived the crash. Only kill it when we can still prove it is
+        // one of ours.
         if (pidAlive(record.pid) && (await isVibeProcess(record.pid))) {
           killGroup(record.pid, "SIGKILL");
         }
-        continue;
+        deleteRow(file, key);
       }
-      keep[key] = record;
     }
-    if (changed) writeRegistry(keep);
   }
+}
+
+/** Remove one row from one registry file, re-reading first (no whole-file clobber). */
+function deleteRow(path: string, key: string): void {
+  const records = readRegistryFile(path);
+  if (!(key in records)) return;
+  delete records[key];
+  writeRegistryFile(path, records); // deletes the file when it becomes empty
 }

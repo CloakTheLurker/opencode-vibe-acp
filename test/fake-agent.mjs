@@ -352,6 +352,16 @@ function runTurn(id, sessionId, promptText) {
       return;
     }
 
+    case "garbage": {
+      // Some agents print diagnostics to stdout (log lines, a banner). The
+      // client must skip unparsable lines and keep the turn alive; a
+      // regression that fails or blocks on them would break the suite.
+      process.stdout.write("vibe 3.1.5 starting in /tmp/whatever (debug banner)\n");
+      say("Survived the banner.");
+      setTimeout(() => doFinish(), 20);
+      return;
+    }
+
     default: {
       say(`Echo: ${promptText.slice(0, 80)}`);
       setTimeout(() => doFinish(), 20);

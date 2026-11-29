@@ -53,13 +53,17 @@ environments only.
 permission: how Vibe's permission requests are answered — ask (default; shown as a normal
 permission prompt: approve once / for session / always), approve (no prompt), deny (refuse every
 request). deny only refuses requests; it does NOT make the session read-only, because Vibe's own
-policy may still act without asking. Use OS-level isolation for hard boundaries.
+policy may still act without asking. Use OS-level isolation for hard boundaries. If a request is
+rejected WITH a reason (a deny rule, or typed feedback), the Vibe turn ends and the reason comes
+back to you as the result (stopReason "permission_rejected") — take it into account and act on it.
+A plain rejection only cancels that one request; Vibe may continue its own way.
 
 Anything not covered by mode/permission (bash allow/deny lists, outside_workdir, trusted folders,
 model) comes from ~/.vibe/config.toml.
 
 Returns: the final message plus a structured summary (tool count, files touched, applied mode,
-usage, duration). The final text is capped at 60k characters; a truncation flag is set when it is.`;
+usage, duration), and a stopReason ("end_turn" / "cancelled" / "permission_rejected" / "error").
+The final text is capped at 60k characters; a truncation flag is set when it is.`;
 
 const BUDGET_TOOL_DESCRIPTION = `Read the monthly Mistral Vibe Code allowance: the plan name, how much of the allowance is used
 (percentage and initial budget), the reset date, and whether pay-as-you-go overflow is on.
@@ -266,13 +270,23 @@ async function resolveSessionCwd(
   requested: string | undefined,
 ): Promise<string> {
   const raw = requested?.trim();
-  const fallback = await sessionDirectory(ctx, sessionID);
-  if (!raw) return fallback;
+  if (!raw) return sessionDirectory(ctx, sessionID);
   // Built-in tools accept a leading @; a custom tool must strip it itself.
   const cleaned = raw.startsWith("@") ? raw.slice(1) : raw;
+  if (/^[A-Za-z]:[\\/]/.test(cleaned)) {
+    // A Windows drive path can never exist on POSIX; fail loudly, not with a
+    // path the model cannot reason about.
+    throw new VibeAcpError(
+      `vibe: cwd "${cleaned}" looks like a Windows path; this plugin runs on POSIX. Use an absolute POSIX path or a path relative to the session directory.`,
+    );
+  }
   // A path that is not absolute resolves against the session directory, the
   // way the user would expect from the tool call.
-  return cleaned.startsWith("/") ? cleaned : `${fallback}/${cleaned}`;
+  if (!cleaned.startsWith("/")) {
+    const fallback = await sessionDirectory(ctx, sessionID);
+    return `${fallback}/${cleaned}`;
+  }
+  return cleaned;
 }
 
 async function sessionDirectory(

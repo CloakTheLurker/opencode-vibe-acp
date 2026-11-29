@@ -19,7 +19,7 @@
     "test:live": "node test/live-smoke.ts"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.18"
   },
   "dependencies": {
     "@opencode/plugin": "2.4.2"

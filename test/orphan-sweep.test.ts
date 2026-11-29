@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 
-import { VibeAgentPool, registryPath } from "../src/pool.ts";
+import { VibeAgentPool } from "../src/pool.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-orphan-"));
 test.after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -83,7 +83,13 @@ test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", asyn
     [String(vibe.pid)]: { pid: vibe.pid, serverPid: dead, cwd: scratch, createdAt: Date.now() },
     [String(other.pid)]: { pid: other.pid, serverPid: dead, cwd: scratch, createdAt: Date.now() },
   };
-  writeFileSync(registryPath(), JSON.stringify(records, null, 2));
+  // The rows live in the dead server's OWN registry file (one file per
+  // server pid; this process's file is managed by its own register/unregister
+  // and never swept).
+  writeFileSync(
+    join(regDir, `pids.${dead}.json`),
+    JSON.stringify(records, null, 2),
+  );
 
   // Constructing the pool runs the startup sweep (one tick later; async since
   // it shells out to `ps` per stale row).

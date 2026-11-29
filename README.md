@@ -17,6 +17,8 @@ Client identity is irrelevant to billing per Mistral's confirmation; what counts
 ## Requirements
 
 - OpenCode v2 with the shared plugin server. The plugin source is TypeScript that OpenCode loads with its own runtime; nothing here spawns `node` itself (the child is `vibe-acp`, a Python script).
+- POSIX (macOS or Linux). The process-group kill, the pid-registry orphan sweep (`ps`), and the PATH lookup are POSIX-only; on Windows the plugin still spawns and talks to `vibe-acp`, but orphans are never reaped and kills reach only the direct process.
+- Node ≥ 22.18 for `npm test` and type-stripping of the `.ts` sources (older 22.x needs `--experimental-strip-types`).
 - Mistral Vibe installed, so `vibe-acp` is on `PATH`:
 
   ```bash
@@ -100,14 +102,14 @@ resets: 2026-12-01T00:00:00Z
 pay-as-you-go: off
 ```
 
-Use it to answer "how much Vibe budget is left?" or to explain a `Vibe budget exhausted` error. It is read-only, costs no tokens, and runs the lookup inside Vibe's own venv, so your sign-in is resolved by Vibe's credential stack and never touches this plugin.
+Use it to answer "how much Vibe budget is left?" or to explain a `Vibe budget exhausted` error. It is read-only, costs no tokens, and runs the lookup inside Vibe's own venv, so your sign-in is resolved by Vibe's credential stack and never touches this plugin. To point the reader at a specific interpreter (e.g. a wrapper `command` that has no venv of its own), set `VIBE_PYTHON`.
 
 ## Permissions: four layers
 
 Behavior outside `mode` and `permission` is governed by Vibe's own config (`~/.vibe/config.toml`): its tool allowlists, bash allow/deny lists, `outside_workdir`, trusted folders.
 
 1. **`mode`** (per call) — Vibe's approval policy. Default `smart-approve`: a classifier runs calls it judges safe and holds back risky ones. `accept-edits` is the fallback if you want deterministic behavior; `auto-approve` is for disposable environments only.
-2. **`permission`** (per call) — how Vibe's `request_permission` calls are answered. Default `ask`: each request is bridged to OpenChamber's normal permission UI (approve once / for session / always). "Always" maps to Vibe's **session-scoped** grant and never the permanent one (which rewrites `~/.vibe/config.toml`).
+2. **`permission`** (per call) — how Vibe's `request_permission` calls are answered. Default `ask`: each request is bridged to OpenChamber's normal permission UI (approve once / for session / always). "Always" maps to Vibe's **session-scoped** grant and never the permanent one (which rewrites `~/.vibe/config.toml`). A **rejection with feedback** (a deny rule, or typing a reason into the prompt) ends the Vibe turn and hands the reason back to the model as the result (`stopReason: "permission_rejected"`); a plain rejection only cancels that one request, and Vibe moves on its own way.
 3. **OpenChamber permission UI** — approve once / for session / always, live, while the turn runs.
 4. **`~/.vibe/config.toml`** — persistent, user-managed: per-tool permissions, bash allow/deny lists, `outside_workdir`, trusted folders.
 
@@ -135,7 +137,7 @@ Tip: point `[utility_models] smart_approve` at a small fast model — each class
 - Per-process active-prompt refcount: one call's cancel or idle expiry never kills a sibling call on the same process.
 - A prompt settles on process exit or a "no update for N" **silence** timeout (default 120s) — never by waiting out `timeoutSeconds` on a hung agent. The silence window is paused while you are answering a permission prompt, so a slow decision is not read as a hang.
 - Each agent runs in its own process group; teardown is a group kill. On plugin unload every warm process is killed.
-- A startup sweep reaps `vibe-acp` children left by a crashed OpenCode server, using an on-disk pid registry (`~/.local/share/opencode-vibe-acp/pids.json`). It verifies each recorded pid still looks like a `vibe-acp` before killing, so a recycled pid now owned by an unrelated process is dropped from the registry but spared. A `vibe-acp` you started by hand never appears in that registry and is never touched.
+- A startup sweep reaps `vibe-acp` children left by a crashed OpenCode server, using an on-disk pid registry (`~/.local/share/opencode-vibe-acp/pids.<server-pid>.json`, one file per server, so two servers can never clobber each other's rows). It verifies each recorded pid still looks like a `vibe-acp` before killing, so a recycled pid now owned by an unrelated process is dropped from the registry but spared. A `vibe-acp` you started by hand never appears in that registry and is never touched.
 - Cancelling during the ~6.5s cold start, or late in a quiet stretch, reports **cancelled**, not timed out.
 
 ## Development

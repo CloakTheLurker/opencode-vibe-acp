@@ -92,6 +92,16 @@ test("happy path: trivial prompt, streamed progress, correct final text", async 
   await pool.disposeAll();
 });
 
+test("unparsable frames: a non-JSON line on stdout does not break the turn", async () => {
+  // Agents occasionally print diagnostics on stdout; the client must skip
+  // unusable lines rather than fail the turn over them.
+  const { pool, promise } = run("garbage");
+  const result = await promise;
+  assert.match(result.text, /Survived the banner/);
+  assert.equal(result.stopReason, "end_turn");
+  await pool.disposeAll();
+});
+
 test("file-writing prompt: file exists, progress showed the tool stage", async () => {
   const dir = mkdtempSync(join(scratch, "tool-file-"));
   const marker = join(dir, "marker.txt");
