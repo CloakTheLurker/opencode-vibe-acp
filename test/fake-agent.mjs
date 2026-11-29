@@ -178,26 +178,24 @@ function runTurn(id, sessionId, promptText) {
         behaviorModifier === "no-title"
           ? { toolCallId: "tc-perm-1" }
           : { toolCallId: "tc-perm-1", title: "bash: git status" };
-      send({
-        jsonrpc: "2.0",
-        id: askId,
-        method: "session/request_permission",
-        params: {
-          sessionId,
-          toolCall: toolCallRef,
-          options: [
-            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-            {
-              optionId: "allow_always",
-              name: "Allow for remainder of this session",
-              kind: "allow_always",
-              _meta: { required_permissions: [{ label: "bash: git status" }] },
-            },
-            { optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" },
-            { optionId: "reject_once", name: "Deny", kind: "reject_once" },
-          ],
+      const options = [
+        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+        {
+          optionId: "allow_always",
+          name: "Allow for remainder of this session",
+          kind: "allow_always",
+          _meta: { required_permissions: [{ label: "bash: git status" }] },
         },
-      });
+        { optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" },
+        { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+      ];
+      const params = { sessionId, toolCall: toolCallRef, options };
+      if (behaviorModifier === "no-session") {
+        // Off-spec: ACP makes sessionId required. The client must refuse the
+        // request cleanly, and the turn must survive that refusal.
+        delete params.sessionId;
+      }
+      send({ jsonrpc: "2.0", id: askId, method: "session/request_permission", params });
       answer.then((outcome) => {
         // The client's result is `{ outcome: { outcome, optionId } }`: the
         // outer field is the ACP response field, the inner is the outcome.
@@ -359,6 +357,25 @@ function runTurn(id, sessionId, promptText) {
       process.stdout.write("vibe 3.1.5 starting in /tmp/whatever (debug banner)\n");
       say("Survived the banner.");
       setTimeout(() => doFinish(), 20);
+      return;
+    }
+
+    case "chatty": {
+      // Streams a chunk every 300ms indefinitely. With a short turn budget
+      // the ABSOLUTE timer fires while the agent is actively sending — the
+      // error must say the budget ran out, not that the agent went silent.
+      // The client's session/cancel ends the turn as cancelled, like the
+      // real agent.
+      let step = 0;
+      const tick = () => {
+        step += 1;
+        notifySessionUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `chunk ${step} ` },
+        });
+        setTimeout(tick, 300);
+      };
+      setTimeout(tick, 300);
       return;
     }
 

@@ -84,7 +84,7 @@ Config changes to `opencode.jsonc` are picked up by the OpenCode server's plugin
 | `prompt` | yes | — | Self-contained task. Vibe cannot see the OpenCode conversation: state the goal, the files/directories, and what counts as done. |
 | `cwd` | no | session dir | Working directory for the Vibe session. Relative paths resolve against the session directory. |
 | `mode` | no | `smart-approve` | Vibe's approval policy: `ask` / `accept-edits` / `smart-approve` / `auto-approve`. Determines which actions generate permission requests at all. |
-| `permission` | no | `ask` | How Vibe's `request_permission` calls are answered: `ask` (normal OpenChamber prompt) / `approve` / `deny`. |
+| `permission` | no | `ask` | How Vibe's `request_permission` calls are answered: `ask` (normal OpenCode prompt) / `approve` / `deny`. |
 | `timeoutSeconds` | no | 900 | Turn budget (5-3600). |
 
 There is deliberately **no** per-call `model` / `thinking` input: ACP exposes no session-scoped model option, and Vibe's only session option is `mode`. Setting model or thinking goes through Vibe's config mutation, which **persists** to `~/.vibe/config.toml` and would clobber your CLI defaults. Vibe runs on its config default.
@@ -109,8 +109,8 @@ Use it to answer "how much Vibe budget is left?" or to explain a `Vibe budget ex
 Behavior outside `mode` and `permission` is governed by Vibe's own config (`~/.vibe/config.toml`): its tool allowlists, bash allow/deny lists, `outside_workdir`, trusted folders.
 
 1. **`mode`** (per call) — Vibe's approval policy. Default `smart-approve`: a classifier runs calls it judges safe and holds back risky ones. `accept-edits` is the fallback if you want deterministic behavior; `auto-approve` is for disposable environments only.
-2. **`permission`** (per call) — how Vibe's `request_permission` calls are answered. Default `ask`: each request is bridged to OpenChamber's normal permission UI (approve once / for session / always). "Always" maps to Vibe's **session-scoped** grant and never the permanent one (which rewrites `~/.vibe/config.toml`). A **rejection with feedback** (a deny rule, or typing a reason into the prompt) ends the Vibe turn and hands the reason back to the model as the result (`stopReason: "permission_rejected"`); a plain rejection only cancels that one request, and Vibe moves on its own way.
-3. **OpenChamber permission UI** — approve once / for session / always, live, while the turn runs.
+2. **`permission`** (per call) — how Vibe's `request_permission` calls are answered. Default `ask`: each request is bridged to OpenCode's normal permission UI (approve once / for this kind of action in this session / always). An approval is scoped to the action Vibe named for it (its tool title), so "always" approves that kind of action for the session — not every action the agent may attempt. The selected Vibe grant is the **session-scoped** one, never the permanent one (which rewrites `~/.vibe/config.toml`). A **rejection with feedback** (a deny rule, or typing a reason into the prompt) ends the Vibe turn and hands the reason back to the model as the result (`stopReason: "permission_rejected"`); a plain rejection only cancels that one request, and Vibe moves on its own way.
+3. **OpenCode permission UI** — approve once / for this kind of action / always, live, while the turn runs.
 4. **`~/.vibe/config.toml`** — persistent, user-managed: per-tool permissions, bash allow/deny lists, `outside_workdir`, trusted folders.
 
 Two honest caveats, documented here because they bite:
@@ -137,7 +137,7 @@ Tip: point `[utility_models] smart_approve` at a small fast model — each class
 - Per-process active-prompt refcount: one call's cancel or idle expiry never kills a sibling call on the same process.
 - A prompt settles on process exit or a "no update for N" **silence** timeout (default 120s) — never by waiting out `timeoutSeconds` on a hung agent. The silence window is paused while you are answering a permission prompt (per session, so it cannot blind a sibling turn's hang detector), so a slow decision is not read as a hang. The wait is bounded: after 15 minutes without an answer the request is cancelled and Vibe decides what to do next.
 - Each agent runs in its own process group; teardown is a group kill. On plugin unload every warm process is killed.
-- A startup sweep reaps `vibe-acp` children left by a crashed OpenCode server, using an on-disk pid registry (`~/.local/share/opencode-vibe-acp/pids.<server-pid>.json`, one file per server, so two servers can never clobber each other's rows). It verifies each recorded pid still looks like a `vibe-acp` before killing, so a recycled pid now owned by an unrelated process is dropped from the registry but spared. A `vibe-acp` you started by hand never appears in that registry and is never touched.
+- A startup sweep reaps `vibe-acp` children left by a crashed OpenCode server, using an on-disk pid registry (`~/.local/share/opencode-vibe-acp/pids.<server-pid>-<run-id>.json`, one file per server instance, so two servers can never clobber each other's rows and a recycled pid cannot adopt a dead server's file). It verifies each recorded pid still looks like a `vibe-acp` before killing, so a recycled pid now owned by an unrelated process is dropped from the registry but spared. A `vibe-acp` you started by hand never appears in that registry and is never touched.
 - Cancelling during the ~6.5s cold start, or late in a quiet stretch, reports **cancelled**, not timed out.
 
 ## Development

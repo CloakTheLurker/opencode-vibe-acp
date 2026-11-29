@@ -356,3 +356,53 @@ test("readVibeBudget: a crashed interpreter surfaces its stderr", async () => {
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test("readVibeBudget: missing payg fields omit the pay-as-you-go line", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
+  try {
+    const stub = join(scratch, "python");
+    writeFileSync(
+      stub,
+      "#!/usr/bin/env sh\necho '{\"plan\": \"EDU\", \"usagePercent\": 10, \"initialBudget\": 100}'\n",
+      { mode: 0o755 },
+    );
+    const savedOverride = process.env.VIBE_PYTHON;
+    process.env.VIBE_PYTHON = stub;
+    try {
+      const budget = await readVibeBudget();
+      const text = budgetFacingText(budget);
+      assert.match(text, /10\.0% of 100/);
+      assert.doesNotMatch(text, /pay-as-you-go/);
+    } finally {
+      if (savedOverride === undefined) delete process.env.VIBE_PYTHON;
+      else process.env.VIBE_PYTHON = savedOverride;
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("readVibeBudget: a billing API failure line reads through", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
+  try {
+    const stub = join(scratch, "python");
+    writeFileSync(
+      stub,
+      "#!/usr/bin/env sh\n" +
+        "echo '{\"plan\": \"PRO\", \"error\": \"Failed to read the billing API (ConnectError). Check your network connection to the Mistral platform.\"}'\n",
+      { mode: 0o755 },
+    );
+    const savedOverride = process.env.VIBE_PYTHON;
+    process.env.VIBE_PYTHON = stub;
+    try {
+      const budget = await readVibeBudget();
+      assert.match(budget.error ?? "", /Failed to read the billing API/);
+      assert.match(budgetFacingText(budget), /Vibe budget: Failed to read/);
+    } finally {
+      if (savedOverride === undefined) delete process.env.VIBE_PYTHON;
+      else process.env.VIBE_PYTHON = savedOverride;
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

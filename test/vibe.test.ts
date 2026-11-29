@@ -198,6 +198,22 @@ test("silence timeout path triggers", async () => {
   await pool.disposeAll();
 });
 
+test("budget timeout on a chatty turn says the budget ran out, not silence", async () => {
+  // The absolute budget fires while the agent is actively streaming (a
+  // genuinely slow task): the error must not claim the agent went quiet,
+  // and must point at raising the budget or splitting the task.
+  const { pool, progress, promise } = run("chatty", { timeoutSeconds: 5 });
+  await assert.rejects(promise, (error) => {
+    assert.ok(error instanceof VibeAcpError);
+    assert.match(error.message, /budget ran out/i);
+    assert.doesNotMatch(error.message, /no update from the agent/i);
+    return true;
+  });
+  // The turn really was chatty: chunks streamed before the budget fired.
+  assert.ok(progress.length > 1, "progress was streaming when the budget ran out");
+  await pool.disposeAll();
+});
+
 test("two concurrent calls on the same cwd: refcount holds, no cross-kill", async () => {
   const { pool, cwd, promise: slow } = run("slow");
   // Second call on the same warm process while the first is still running.
@@ -297,6 +313,22 @@ test("permission flow (no-title wire shape): action named from option labels", a
   assert.equal(askCalls.length, 1, "the permission prompt was invoked");
   assert.match(askCalls[0]!.message, /bash: git status/, "action named from the option labels");
   assert.match(result.text, /Selected allow_always/, "session-scoped grant selected");
+  await pool.disposeAll();
+});
+
+test("permission request without a sessionId is refused; the turn survives", async () => {
+  // ACP makes sessionId required (the real agent always sends it). An
+  // off-spec request must be answered with an error — not a pause of the
+  // hang detector for the whole process — and the turn must continue after
+  // the refusal.
+  const { pool, askCalls, promise } = run("permission", {
+    permission: "ask",
+    agentArgs: ["no-session"],
+  });
+  const result = await promise;
+  assert.equal(askCalls.length, 0, "the off-spec request never reached the user");
+  assert.match(result.text, /Denied by the user/, "the agent saw the refusal and moved on");
+  assert.equal(result.cancelled, false, "the turn completed, it was not a cancellation");
   await pool.disposeAll();
 });
 

@@ -51,18 +51,20 @@ classifier run calls it judges safe and holds back risky ones; auto-approve is f
 environments only.
 
 permission: how Vibe's permission requests are answered — ask (default; shown as a normal
-permission prompt: approve once / for session / always), approve (no prompt), deny (refuse every
-request). deny only refuses requests; it does NOT make the session read-only, because Vibe's own
-policy may still act without asking. Use OS-level isolation for hard boundaries. If a request is
-rejected WITH a reason (a deny rule, or typed feedback), the Vibe turn ends and the reason comes
-back to you as the result (stopReason "permission_rejected") — take it into account and act on it.
-A plain rejection only cancels that one request; Vibe may continue its own way.
+permission prompt: approve once / for this kind of action in this session / always), approve (no
+prompt), deny (refuse every request). deny only refuses requests; it does NOT make the session
+read-only, because Vibe's own policy may still act without asking. Use OS-level isolation for hard
+boundaries. An unanswered prompt is auto-cancelled after 15 minutes. If a request is rejected WITH
+a reason (a deny rule, or typed feedback), the Vibe turn ends and the reason comes back to you as
+the result (stopReason "permission_rejected") — take it into account and act on it. A plain
+rejection only cancels that one request; Vibe may continue its own way.
 
 Anything not covered by mode/permission (bash allow/deny lists, outside_workdir, trusted folders,
 model) comes from ~/.vibe/config.toml.
 
 Returns: the final message plus a structured summary (tool count, files touched, applied mode,
-usage, duration), and a stopReason ("end_turn" / "cancelled" / "permission_rejected" / "error").
+usage, duration), and a stopReason ("end_turn" / "cancelled" / "permission_rejected"). Failures
+are not a stopReason: they surface as tool errors with an actionable message.
 The final text is capped at 60k characters; a truncation flag is set when it is.`;
 
 const BUDGET_TOOL_DESCRIPTION = `Read the monthly Mistral Vibe Code allowance: the plan name, how much of the allowance is used
@@ -132,20 +134,19 @@ export default Plugin.define({
           if (typeof input?.prompt !== "string" || !input.prompt.trim()) {
             throw new VibeAcpError("vibe: prompt is required and must be a non-empty string.");
           }
-          const sessionCwd = await resolveSessionCwd(ctx, context.sessionID, input.cwd);
-          const mode = (input.mode as VibeMode | undefined) ?? DEFAULT_MODE;
           const permission = (input.permission as VibePermission | undefined) ?? DEFAULT_PERMISSION;
-          const timeoutSeconds = clampTimeoutSeconds(input.timeoutSeconds);
-
           if (permission === "ask" && context.automation) {
             // Nobody is present in an automation: an "ask" prompt can never be
             // answered, and the run would hang until its timeout. Fail fast
-            // with the reason instead.
+            // with the reason instead, before any other work.
             throw new Error(
               'vibe: permission "ask" cannot be used in an automation (no one to answer). ' +
                 'Use "approve" or "deny" instead.',
             );
           }
+          const sessionCwd = await resolveSessionCwd(ctx, context.sessionID, input.cwd);
+          const mode = (input.mode as VibeMode | undefined) ?? DEFAULT_MODE;
+          const timeoutSeconds = clampTimeoutSeconds(input.timeoutSeconds);
 
           const result = await runVibeTask({
             pool,

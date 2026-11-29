@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -70,21 +71,22 @@ export interface PoolOptions {
 }
 
 /**
- * Where the pid registry lives. One file per OpenCode server pid: a server
- * only ever reads and writes its own file, so two servers (or the startup
- * sweep and a concurrent register on the same server) can never clobber each
- * other's rows through a read-modify-write race. A registry entry is proof
- * that a given `vibe-acp` process was spawned by this plugin for a given
- * server, which is what the startup sweep needs to reap orphans without ever
- * touching a process the user started by hand.
+ * Where the pid registry lives. One file per server INSTANCE: a server only
+ * ever reads and writes its own file, so two servers (or the startup sweep
+ * and a concurrent register on the same server) can never clobber each
+ * other's rows through a read-modify-write race. The name carries a
+ * per-startup suffix, not just the pid, because a recycled pid must not let
+ * a new server adopt a previous (dead) server's file and delete its rows. A
+ * registry entry is proof that a given `vibe-acp` process was spawned by
+ * this plugin for a given server, which is what the startup sweep needs to
+ * reap orphans without ever touching a process the user started by hand.
  */
-export function registryPath(): string {
-  const base = process.env.VIBE_ACP_REGISTRY_DIR || join(homedir(), ".local", "share", "opencode-vibe-acp");
-  return join(base, `pids.${process.pid}.json`);
+export function registryBaseDir(): string {
+  return process.env.VIBE_ACP_REGISTRY_DIR || join(homedir(), ".local", "share", "opencode-vibe-acp");
 }
 
-function registryDir(): string {
-  return dirname(registryPath());
+function registryFileFor(): string {
+  return join(registryBaseDir(), `pids.${process.pid}-${randomBytes(3).toString("hex")}.json`);
 }
 
 interface RegistryRecord {
@@ -142,20 +144,22 @@ function writeRegistryFile(path: string, records: Record<string, RegistryRecord>
   }
 }
 
-function readRegistry(): Record<string, RegistryRecord> {
-  return readRegistryFile(registryPath());
+function readRegistry(path: string): Record<string, RegistryRecord> {
+  return readRegistryFile(path);
 }
 
-function writeRegistry(records: Record<string, RegistryRecord>): void {
-  writeRegistryFile(registryPath(), records);
+function writeRegistry(path: string, records: Record<string, RegistryRecord>): void {
+  writeRegistryFile(path, records);
 }
 
 /** Every registry file in the directory, this server's and other servers'. */
 function registryFiles(): string[] {
   try {
-    const dir = registryDir();
+    const dir = registryBaseDir();
     return readdirSync(dir)
-      .filter((name) => /^pids\.\d+\.json$/.test(name))
+      // The optional per-startup suffix also matches the pre-suffix format,
+      // so files written by an older plugin version are still swept.
+      .filter((name) => /^pids\.\d+(-[0-9a-f]{6})?\.json$/.test(name))
       .map((name) => join(dir, name));
   } catch {
     return [];
@@ -242,13 +246,21 @@ export class VibeAgentPool {
   >();
   private sweepTimer?: NodeJS.Timeout;
   private readonly options: PoolOptions;
+  /**
+   * This server instance's registry file (per-instance name; empty for
+   * ephemeral pools). A recycled pid must not let a new server adopt a dead
+   * server's file, hence the random suffix.
+   */
+  private readonly registryFile: string;
 
   constructor(options: PoolOptions) {
     this.options = options;
+    this.registryFile = options.ephemeral ? "" : registryFileFor();
     if (!options.ephemeral) {
       // Async and after the first tick: the sweep shells out to `ps` per stale
-      // row, and a server startup must not stall on it.
-      setTimeout(() => void this.sweepOrphansAtStartup(), 0);
+      // row, and a server startup must not stall on it. Best-effort
+      // bookkeeping must never crash the server either.
+      setTimeout(() => void this.sweepOrphansAtStartup().catch(() => undefined), 0);
     }
     this.sweepTimer = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS);
     this.sweepTimer.unref?.();
@@ -298,47 +310,52 @@ export class VibeAgentPool {
       if (this.entries.size >= this.maxProcesses) this.evictLru();
 
       const client = this.spawn(key);
-      let init: AcpInitializeResult;
       try {
-        init = await client.initialize({
-          name: this.options.clientName ?? CLIENT_NAME,
-          title: "OpenCode",
-          version: this.options.clientVersion ?? PLUGIN_VERSION,
-        });
-      } catch (error) {
-        // A spawn failure (ENOENT) or a handshake timeout must not leave a
-        // half-created process behind.
+        let init: AcpInitializeResult;
+        try {
+          init = await client.initialize({
+            name: this.options.clientName ?? CLIENT_NAME,
+            title: "OpenCode",
+            version: this.options.clientVersion ?? PLUGIN_VERSION,
+          });
+        } catch (error) {
+          // A spawn failure (ENOENT) or a handshake timeout must not leave a
+          // half-created process behind; the outer catch handles it.
+          throw error;
+        }
+
+        // The protocol is young and client-side behavior changes fast (tool
+        // delegation went inert in 3.1.5). A version we have not verified is a
+        // silent-behavior-change risk, so refuse it loudly instead of guessing.
+        const version = init.agentInfo?.version;
+        if (!isCompatibleAgentVersion(version)) {
+          throw new Error(
+            `vibe-acp version ${version ?? "unknown"} is not supported by this plugin (expected 3.1.x). ` +
+              "Pin the plugin's verified version or update its compatibility check.",
+          );
+        }
+
+        const entry: Entry = {
+          client,
+          cwd: key,
+          active: 0,
+          lastUsedAt: Date.now(),
+          init,
+        };
+        this.register(client.pid, key);
+        this.entries.set(key, entry);
         this.creating.delete(key);
-        await client.dispose();
+        return { client, init, entry };
+      } catch (error) {
+        // EVERY failure path (spawn ENOENT, handshake timeout, version gate,
+        // or anything unexpected): drop the in-flight creation and kill the
+        // half-created process, so a later acquire starts fresh instead of
+        // awaiting a promise that is already dead — which would otherwise
+        // wedge this cwd for the server's lifetime and leak the process.
+        this.creating.delete(key);
+        await client.dispose().catch(() => undefined);
         throw error;
       }
-
-      // The protocol is young and client-side behavior changes fast (tool
-      // delegation went inert in 3.1.5). A version we have not verified is a
-      // silent-behavior-change risk, so refuse it loudly instead of guessing.
-      const version = init.agentInfo?.version;
-      if (!isCompatibleAgentVersion(version)) {
-        this.creating.delete(key);
-        this.unregister(client.pid);
-        await client.dispose();
-        this.remove(key);
-        throw new Error(
-          `vibe-acp version ${version ?? "unknown"} is not supported by this plugin (expected 3.1.x). ` +
-            "Pin the plugin's verified version or update its compatibility check.",
-        );
-      }
-
-      const entry: Entry = {
-        client,
-        cwd: key,
-        active: 0,
-        lastUsedAt: Date.now(),
-        init,
-      };
-      this.register(client.pid, key);
-      this.entries.set(key, entry);
-      this.creating.delete(key);
-      return { client, init, entry };
     })();
 
     this.creating.set(key, creation);
@@ -425,11 +442,12 @@ export class VibeAgentPool {
     const keys = [...this.entries.keys()];
     await Promise.all(keys.map((key) => this.teardown(key, this.entries.get(key)!)));
     this.sessionHandlers.clear();
-    // We are unloading; drop our registry file so nothing of ours looks
-    // orphaned to the next startup. Other servers' files are not ours to touch.
-    if (!this.options.ephemeral) {
-      rmSync(registryPath(), { force: true });
-    }
+    // We are unloading; our rows were dropped by each teardown's unregister,
+    // so the file is (or should be) empty. No blanket delete: an acquire that
+    // lands between the teardowns and here has a LIVE process and a fresh
+    // row that must survive, and deleting our file would wipe it — leaving
+    // that process an unregistered orphan. A stale file is inert: its rows
+    // are kept (server alive) until our crash, then swept like any other.
   }
 
   /** Number of warm processes, for diagnostics. */
@@ -437,19 +455,33 @@ export class VibeAgentPool {
     return this.entries.size;
   }
 
+  /**
+   * Record a spawned process. The registry is best-effort bookkeeping: a
+   * disk/permission failure degrades to a possible future orphan, never to a
+   * broken cold start or a leaked, untracked process.
+   */
   private register(pid: number | undefined, cwd: string): void {
-    if (!pid || this.options.ephemeral) return;
-    const records = readRegistry();
-    records[String(pid)] = { pid, serverPid: process.pid, cwd, createdAt: Date.now() };
-    writeRegistry(records);
+    if (!pid || !this.registryFile) return;
+    try {
+      const records = readRegistry(this.registryFile);
+      records[String(pid)] = { pid, serverPid: process.pid, cwd, createdAt: Date.now() };
+      writeRegistry(this.registryFile, records);
+    } catch {
+      // See above: never throw from here.
+    }
   }
 
+  /** Drop a process's row (also called from event-loop callbacks: never throw). */
   private unregister(pid: number | undefined): void {
-    if (!pid || this.options.ephemeral) return;
-    const records = readRegistry();
-    if (records[String(pid)]?.serverPid === process.pid) {
-      delete records[String(pid)];
-      writeRegistry(records);
+    if (!pid || !this.registryFile) return;
+    try {
+      const records = readRegistry(this.registryFile);
+      if (records[String(pid)]?.serverPid === process.pid) {
+        delete records[String(pid)];
+        writeRegistry(this.registryFile, records);
+      }
+    } catch {
+      // Best-effort; a stale row is reclaimed by the next startup's sweep.
     }
   }
 
@@ -508,7 +540,8 @@ export class VibeAgentPool {
    * Reap `vibe-acp` processes whose owning OpenCode server crashed or was
    * killed before its cleanup ran.
    *
-   * Each server owns one registry file (its own pid in the name), and a
+   * Each server owns one registry file (its own pid + a per-startup suffix in
+   * the name — a recycled pid must not adopt a dead server's file), and a
    * server only ever reads/writes that file, so no two servers interleave a
    * read-modify-write on shared rows. This sweep visits the OTHER servers'
    * files. A record is actionable when the owning server is dead, the agent
@@ -522,7 +555,7 @@ export class VibeAgentPool {
    */
   private async sweepOrphansAtStartup(): Promise<void> {
     for (const file of registryFiles()) {
-      if (file === registryPath()) continue; // our own file: we manage its lifetime
+      if (file === this.registryFile) continue; // our own file: we manage its lifetime
       const records = readRegistryFile(file);
       for (const [key, record] of Object.entries(records)) {
         if (pidAlive(record.serverPid)) continue; // that server is alive; it owns the row

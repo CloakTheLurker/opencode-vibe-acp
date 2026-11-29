@@ -69,9 +69,20 @@ async def main() -> int:
         )
         return 0
 
-    read = await HttpBillingGateway().read(
-        api_base=provider.api_base, credentials=credentials, with_budget=True
-    )
+    try:
+        read = await HttpBillingGateway().read(
+            api_base=provider.api_base, credentials=credentials, with_budget=True
+        )
+    except Exception as exc:  # noqa: BLE001 - network errors embed URLs; type name only
+        emit(
+            {
+                "error": (
+                    f"Failed to read the billing API ({type(exc).__name__}). "
+                    "Check your network connection to the Mistral platform."
+                )
+            }
+        )
+        return 0
 
     out: dict = {}
     subscription = read.subscription
@@ -102,5 +113,15 @@ if __name__ == "__main__":
     try:
         sys.exit(asyncio.run(main()))
     except Exception as exc:  # noqa: BLE001 - last resort, keep the JSON contract
-        emit({"error": f"{type(exc).__name__}: {exc}"})
+        # Type name only: exception messages can embed values (URLs, object
+        # dumps) and this line ends up verbatim in the model-facing readout.
+        emit(
+            {
+                "error": (
+                    f"Unexpected failure while reading the Vibe budget "
+                    f"({type(exc).__name__}). Reinstall or upgrade mistral-vibe "
+                    "and try again."
+                )
+            }
+        )
         sys.exit(0)

@@ -99,7 +99,11 @@ export interface VibeRunResult {
 }
 
 export interface PermissionAsk {
-  /** Short heading for the permission prompt. */
+  /**
+   * The action being approved (Vibe's tool title or its option labels),
+   * truncated. The bridge uses it as the permission resource, so "always"
+   * approvals are per-action, not blanket.
+   */
   title: string;
   /** What the action is, and exactly what the approval covers. */
   message: string;
@@ -550,16 +554,18 @@ export async function decidePermission(
   // `call.title`, which is frequently absent.
   const labels = permissionLabels(allow);
   const streamed = call?.toolCallId ? toolTitle(call.toolCallId)?.title?.trim() : undefined;
-  const title =
+  const rawTitle =
     call?.title?.trim() ||
     labels[0] ||
     streamed ||
     (call?.toolCallId ? `tool ${call.toolCallId}` : undefined);
-  if (!title) {
+  if (!rawTitle) {
     // No title on the request, no labels on the option, nothing streamed: we
     // would be asking the user to approve a mystery. Decline it instead.
     return { outcome: "cancelled" };
   }
+  // Agent-controlled text becomes a permission resource: cap it.
+  const title = truncateForPrompt(rawTitle);
   const scope = grant
     ? `Approve for the rest of this Vibe session? ("${sanitize(grant.name ?? grant.optionId)}")`
     : "Approve once?";
@@ -571,8 +577,15 @@ export async function decidePermission(
     // rethrows into the outer catch. Without the bound the session's silence
     // window would stay paused forever, blinding the hang detector.
     const askPromise = ask({
-      title: "Vibe wants to act",
-      message: [truncateForPrompt(title), ...labels.map(truncateForPrompt), scope].join("\n\n"),
+      // The action title is the resource key: "always" must approve this
+      // kind of action for the session, not every action the agent may
+      // attempt. The heading goes in the message.
+      title,
+      message: [
+        "Vibe wants to act",
+        ...labels.map(truncateForPrompt),
+        scope,
+      ].join("\n\n"),
     });
     let timer: NodeJS.Timeout | undefined;
     let abortListener: (() => void) | undefined;
@@ -709,18 +722,25 @@ export function explainTurnError(
         return new VibeAcpError(error.message);
     }
     // A deadline that fires after total silence is not a long task: nothing
-    // came back at all. Saying which one it was is the difference between
-    // waiting for a slow model and killing a stuck process.
-    const silent = context.silentMs;
-    const quiet =
-      silent !== undefined && silent > 0
-        ? ` (no update from the agent for ${formatSilence(silent)}` +
-          (context.stage ? ` after ${context.stage}` : "") +
-          ")"
-        : "";
+    // came back at all. A budget timeout on a chatty turn is the opposite:
+    // the work is real and slow. Saying which one it is is the difference
+    // between waiting for a slow model and killing a stuck process.
+    if (error.silent) {
+      const silent = context.silentMs;
+      const quiet =
+        silent !== undefined && silent > 0
+          ? ` (no update from the agent for ${formatSilence(silent)}` +
+            (context.stage ? ` after ${context.stage}` : "") +
+            ")"
+          : "";
+      return new VibeAcpError(
+        `${error.message}${quiet}. Nothing is coming from vibe-acp: stop the turn and retry. ` +
+          "If this really is a long task, raise timeoutSeconds.",
+      );
+    }
     return new VibeAcpError(
-      `${error.message}${quiet}. Nothing is coming from vibe-acp: stop the turn and retry. ` +
-        "If this really is a long task, raise timeoutSeconds.",
+      `${error.message}. Vibe was still working when the turn budget ran out, so it was stopped — ` +
+        "its partial work may exist. Raise timeoutSeconds or split the task into smaller steps.",
     );
   }
   const message = error instanceof Error ? error.message : String(error);
