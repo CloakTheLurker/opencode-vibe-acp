@@ -50,13 +50,19 @@ export function resolveVibePython(command?: string): string | undefined {
 
 function resolveVibePythonForBinary(binary: string): string | undefined {
   const candidates: string[] = [];
-  const pathDirs = (process.env.PATH ?? "").split(":");
-  for (const dir of pathDirs) {
-    if (dir) candidates.push(join(dir, binary));
+  if (isAbsolute(binary)) {
+    // An absolute `command` / VIBE_ACP_BIN: take it as-is. (join(dir, "/x")
+    // would discard the dir and produce candidates that never exist.)
+    candidates.push(binary);
+  } else {
+    const pathDirs = (process.env.PATH ?? "").split(":");
+    for (const dir of pathDirs) {
+      if (dir) candidates.push(join(dir, binary));
+    }
+    candidates.push(
+      join(process.env.HOME ?? "", ".local", "share", "uv", "tools", "mistral-vibe", "bin", binary),
+    );
   }
-  candidates.push(
-    join(process.env.HOME ?? "", ".local", "share", "uv", "tools", "mistral-vibe", "bin", binary),
-  );
 
   for (const candidate of candidates) {
     try {
