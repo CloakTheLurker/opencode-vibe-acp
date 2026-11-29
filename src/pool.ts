@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { execSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 
@@ -112,6 +113,25 @@ function pidAlive(pid: number): boolean {
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * True when the process at `pid` still looks like a `vibe-acp` we spawned.
+ * A pid can be recycled by the OS for an unrelated process after the agent
+ * dies; verifying the command line before killing is what makes reaping a
+ * crashed server's orphans safe. Unknown/undecodable answers are "no".
+ */
+function isVibeProcess(pid: number): boolean {
+  try {
+    const command = execSync(`ps -o command= -p ${pid}`, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 3_000,
+    }).trim();
+    return /vibe[\s-]acp|vibe_acp|acp\.entrypoint|mistral_vibe/i.test(command);
+  } catch {
+    return false;
   }
 }
 
@@ -392,30 +412,27 @@ export class VibeAgentPool {
    * Reap `vibe-acp` processes whose owning OpenCode server crashed or was
    * killed before its cleanup ran.
    *
-   * The pid registry is the only source of truth. We only ever kill a process
-   * recorded under *this* server's pid: the record proves this plugin spawned
-   * it, so a recycled pid cannot be mistaken for an orphan of ours. Records of
-   * *other* servers whose process is dead are garbage-collected from the
-   * registry but never killed — by the time we see them the pid may have been
-   * recycled by an unrelated process, and killing that would be a much worse
-   * mistake than a leaked 280 MB. A `vibe-acp` the user started by hand never
-   * appears in the registry and is never touched.
+   * The pid registry is the only source of truth. A record names the agent
+   * pid and the server pid that spawned it. A record is actionable when the
+   * owning server is dead *and* the agent pid is still alive *and* the
+   * process at that pid still looks like a `vibe-acp` (guarding against a
+   * recycled pid now belonging to an unrelated process). Records whose server
+   * is dead are always garbage-collected. A `vibe-acp` the user started by
+   * hand never appears in the registry and is never touched.
    */
   private sweepOrphansAtStartup(): void {
     const records = readRegistry();
     let changed = false;
     const keep: Record<string, RegistryRecord> = {};
     for (const [key, record] of Object.entries(records)) {
-      if (record.serverPid === process.pid) {
-        // A previous instance of this server died without cleanup.
-        if (pidAlive(record.pid)) killGroup(record.pid, "SIGKILL");
-        changed = true; // drop the stale row either way
-        continue;
-      }
-      if (!pidAlive(record.serverPid)) {
-        // Another server died: its row is stale, but its agent pid may be
-        // recycled — GC the row, spare the process.
-        changed = true;
+      const serverAlive = pidAlive(record.serverPid);
+      if (!serverAlive) {
+        changed = true; // the owning server is gone: drop the row
+        // The agent may have outlived the crash. Only kill it when we can
+        // still prove it is one of ours.
+        if (pidAlive(record.pid) && isVibeProcess(record.pid)) {
+          killGroup(record.pid, "SIGKILL");
+        }
         continue;
       }
       keep[key] = record;
