@@ -22,17 +22,22 @@ interface RunOverrides {
   silenceMs?: number;
   ask?: (ask: PermissionAsk) => Promise<boolean>;
   askResult?: boolean;
+  /** When set, the ask callback rejects with this error (a rejection). */
+  askError?: Error;
+  /** When set, the ask callback resolves only after this many ms. */
+  askDelayMs?: number;
   signal?: AbortSignal;
   cwd?: string;
+  /** Extra fake-agent arguments (behavior modifiers). */
+  agentArgs?: string[];
 }
 
-function makePool(behavior?: string, opts: { cwd?: string; [k: string]: unknown } = {}) {
+function makePool(behavior?: string, opts: RunOverrides = {}) {
   const cwd = opts.cwd ?? mkdtempSync(join(scratch, `${behavior ?? "default"}-`));
-  const { cwd: _ignore, ...rest } = opts;
+  const { cwd: _ignore, agentArgs, ...rest } = opts;
   const pool = new VibeAgentPool({
     command: "node",
-    args: [FAKE_AGENT, behavior ?? "default"],
-    cwd,
+    args: [FAKE_AGENT, behavior ?? "default", ...(agentArgs ?? [])],
     ephemeral: true,
     idleMs: 0,
     maxProcesses: 2,
@@ -42,8 +47,7 @@ function makePool(behavior?: string, opts: { cwd?: string; [k: string]: unknown 
 }
 
 function run(behavior?: string, overrides: RunOverrides & { cwd?: string } = {}) {
-  const { cwd, ...rest } = overrides;
-  const created = makePool(behavior, { cwd });
+  const created = makePool(behavior, overrides);
   const pool = created.pool;
   const dir = created.cwd;
   const progress: string[] = [];
@@ -51,19 +55,25 @@ function run(behavior?: string, overrides: RunOverrides & { cwd?: string } = {})
   const promise = runVibeTask({
     pool,
     cwd: dir,
-    prompt: rest.prompt ?? "Say hello to the test harness.",
-    mode: (rest.mode as VibeMode | undefined) ?? "smart-approve",
-    permission: (rest.permission as VibePermission | undefined) ?? "approve",
-    timeoutSeconds: rest.timeoutSeconds ?? 30,
-    silenceMs: rest.silenceMs,
+    prompt: overrides.prompt ?? "Say hello to the test harness.",
+    mode: (overrides.mode as VibeMode | undefined) ?? "smart-approve",
+    permission: (overrides.permission as VibePermission | undefined) ?? "approve",
+    timeoutSeconds: overrides.timeoutSeconds ?? 30,
+    silenceMs: overrides.silenceMs,
     onProgress: (p) => progress.push(p.status),
-    ask: rest.ask
-      ? rest.ask
+    ask: overrides.ask
+      ? overrides.ask
       : (ask) => {
           askCalls.push(ask);
-          return Promise.resolve(rest.askResult ?? true);
+          const delay = overrides.askDelayMs
+            ? (fn: () => void) => setTimeout(fn, overrides.askDelayMs)
+            : (fn: () => void) => fn();
+          if (overrides.askError) {
+            return new Promise((_, reject) => delay(() => reject(overrides.askError)));
+          }
+          return new Promise((resolve) => delay(() => resolve(overrides.askResult ?? true)));
         },
-    signal: rest.signal,
+    signal: overrides.signal,
   });
   return { pool, cwd: dir, progress, askCalls, promise };
 }
@@ -137,7 +147,6 @@ test("process killed mid-turn: prompt settles with an error, no hang", async () 
 test("auth not set up (spawn fails): error names the setup step", async () => {
   const pool = new VibeAgentPool({
     command: "/nonexistent/vibe-acp-binary",
-    cwd: scratch,
     ephemeral: true,
     idleMs: 0,
   });
@@ -213,12 +222,144 @@ test("two concurrent calls on different cwds: two processes, independent", async
   await b.pool.disposeAll();
 });
 
+test("cancelling one call on a shared process does not kill the sibling", async () => {
+  // The refcount invariant from the plan: one call's cancel (and its end-of-
+  // turn release) must not tear down the process a sibling is still using.
+  const controller = new AbortController();
+  const first = run("slow", { permission: "approve", signal: controller.signal });
+  // Wait until the first turn is well underway on its warm process.
+  await new Promise((r) => setTimeout(r, 600));
+  const second = runVibeTask({
+    pool: first.pool,
+    cwd: first.cwd,
+    prompt: "sibling call",
+    permission: "approve",
+    timeoutSeconds: 30,
+  });
+  // Cancel the first while the second is mid-prompt on the same process.
+  controller.abort();
+  const [firstResult, secondResult] = await Promise.all([first.promise, second]);
+  assert.equal(firstResult.cancelled, true, "the first call reported its cancel");
+  assert.match(secondResult.text, /chunk 16/, "the sibling finished its own turn");
+  assert.equal(first.pool.size, 1, "the shared process survived the sibling's turn");
+  await first.pool.disposeAll();
+});
+
+test("a late cancel after a quiet stretch reports cancelled, not a timeout", async () => {
+  // M2: the agent goes silent (no chunks), the user cancels near the end of
+  // the silence window. The silence timer must not beat the abort grace into
+  // reporting a hang for what the user did on purpose.
+  const controller = new AbortController();
+  const { pool, promise } = run("slow", {
+    permission: "approve",
+    signal: controller.signal,
+    silenceMs: 1_200,
+    timeoutSeconds: 30,
+  });
+  // Let the turn start streaming, then wait until most of the silence window
+  // has elapsed since the last update, and cancel.
+  await new Promise((r) => setTimeout(r, 900));
+  controller.abort();
+  const result = await promise;
+  assert.equal(result.cancelled, true, "reported as cancelled");
+  assert.equal(result.stopReason, "cancelled");
+  await pool.disposeAll();
+});
+
 test("permission flow: ask -> prompt -> session grant; permanent never selected", async () => {
   const { pool, askCalls, promise } = run("permission", { permission: "ask" });
   const result = await promise;
   assert.ok(askCalls.length >= 1, "the permission prompt was invoked");
   assert.match(result.text, /Selected allow_always/, "session-scoped grant selected");
   assert.doesNotMatch(result.text, /allow_always_permanent/, "permanent grant never selected");
+  await pool.disposeAll();
+});
+
+test("permission flow (no-title wire shape): action named from option labels", async () => {
+  // The real vibe-acp 3.1.x sends only a toolCallId in the request (null
+  // fields are dropped on the wire). The bridge must still show the user what
+  // they are approving, from the option's required_permissions labels.
+  const { pool, askCalls, promise } = run("permission", {
+    permission: "ask",
+    agentArgs: ["no-title"],
+  });
+  const result = await promise;
+  assert.equal(askCalls.length, 1, "the permission prompt was invoked");
+  assert.match(askCalls[0]!.message, /bash: git status/, "action named from the option labels");
+  assert.match(result.text, /Selected allow_always/, "session-scoped grant selected");
+  await pool.disposeAll();
+});
+
+test("permission deny: request cancelled, the turn continues and completes", async () => {
+  const { pool, askCalls, promise } = run("permission", { permission: "deny" });
+  const result = await promise;
+  assert.equal(askCalls.length, 0, "no prompt under the deny policy");
+  assert.match(result.text, /Denied by the user/, "the agent reported the refusal");
+  assert.equal(result.cancelled, false, "the turn completed, it was not a cancellation");
+  await pool.disposeAll();
+});
+
+test("permission flow: a session grant means the same pattern is not asked twice", async () => {
+  const { pool, askCalls, promise } = run("permission-twice", { permission: "ask" });
+  const result = await promise;
+  assert.equal(askCalls.length, 1, "the second same-pattern action did not ask again");
+  assert.match(result.text, /without asking again/, "the agent ran the second action on the grant");
+  assert.match(result.text, /selected allow_always/, "session-scoped grant selected");
+  await pool.disposeAll();
+});
+
+test("permission flow: with only an once grant, the same pattern is asked again", async () => {
+  const { pool, askCalls, promise } = run("permission-twice", {
+    permission: "ask",
+    agentArgs: ["once-only"],
+  });
+  const result = await promise;
+  assert.equal(askCalls.length, 2, "an once grant does not cover the second action");
+  assert.match(result.text, /Second action/, "the second action ran after its own approval");
+  await pool.disposeAll();
+});
+
+test("a slow permission answer does not trip the silence timeout", async () => {
+  // The agent is quiet for the whole time the user decides; the 1s silence
+  // window must be paused for it, not let the turn die at 1s.
+  const { pool, askCalls, promise } = run("permission-slow", {
+    permission: "ask",
+    askDelayMs: 2_500,
+    silenceMs: 1_000,
+    timeoutSeconds: 30,
+  });
+  const started = Date.now();
+  const result = await promise;
+  assert.equal(askCalls.length, 1);
+  assert.ok(Date.now() - started >= 2_500, "the ask really waited for the user");
+  assert.match(result.text, /Done\./, "the turn completed after the slow answer");
+  assert.equal(result.cancelled, false);
+  await pool.disposeAll();
+});
+
+test("a rejection with feedback ends the turn and reaches the model", async () => {
+  // OpenCode's contract: a rejection with feedback (or a deny rule) rejects
+  // assert with a Tool.Error. The reason must land in the result, not be
+  // dropped while the Vibe turn limps on.
+  const feedback = new Error("no — use the staging database, not prod");
+  feedback.name = "Tool.Error";
+  const { pool, promise } = run("permission-slow", {
+    permission: "ask",
+    askError: feedback,
+  });
+  const result = await promise;
+  assert.equal(result.stopReason, "permission_rejected", "the turn was ended by the rejection");
+  assert.match(result.text, /staging database/, "the feedback reached the model-facing text");
+  await pool.disposeAll();
+});
+
+test("a plain rejection cancels the request; Vibe continues with its own policy", async () => {
+  const plain = new Error("denied");
+  const { pool, askCalls, promise } = run("permission", { permission: "ask", askError: plain });
+  const result = await promise;
+  assert.equal(askCalls.length, 1);
+  assert.match(result.text, /Denied by the user/, "the agent saw the refusal and moved on");
+  assert.notEqual(result.stopReason, "permission_rejected", "no feedback, no forced end");
   await pool.disposeAll();
 });
 

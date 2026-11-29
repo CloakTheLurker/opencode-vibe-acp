@@ -14,9 +14,6 @@
 
 export const PROTOCOL_VERSION = 1;
 
-/** The agent versions this client has been verified against. */
-export const EXPECTED_AGENT_VERSIONS = ["3.1.5"] as const;
-
 export const AGENT_METHODS = {
   initialize: "initialize",
   newSession: "session/new",
@@ -176,6 +173,19 @@ export function parseSemver(version: string): [number, number, number] | null {
   const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
   if (!match) return null;
   return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * The user rejected a permission with a reason (a deny rule, or a rejection
+ * that carried feedback such as "no — do X instead"). The reason must reach
+ * the model, so the run aborts and reports it rather than letting Vibe
+ * continue with the action denied.
+ */
+export class PermissionDeniedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PermissionDeniedError";
+  }
 }
 
 /**

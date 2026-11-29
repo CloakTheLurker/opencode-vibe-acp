@@ -22,6 +22,10 @@
 import { writeFileSync } from "node:fs";
 
 const behavior = process.argv[2] ?? "default";
+// Optional modifier for the permission behavior: "no-title" makes the agent
+// send the request with only a toolCallId (the shape the real vibe-acp 3.1.x
+// actually produces, since the ACP library drops null fields).
+const behaviorModifier = process.argv[3] ?? "";
 let nextSession = 1;
 let nextPermissionId = 1000;
 const sessions = new Map();
@@ -167,13 +171,20 @@ function runTurn(id, sessionId, promptText) {
       const answer = new Promise((resolve) => {
         pendingPermissions.set(askId, resolve);
       });
+      // The real agent sends only a toolCallId here (null fields are dropped
+      // on the wire); with the "no-title" modifier the fake matches that, so
+      // the bridge must be able to name the action from the option labels.
+      const toolCallRef =
+        behaviorModifier === "no-title"
+          ? { toolCallId: "tc-perm-1" }
+          : { toolCallId: "tc-perm-1", title: "bash: git status" };
       send({
         jsonrpc: "2.0",
         id: askId,
         method: "session/request_permission",
         params: {
           sessionId,
-          toolCall: { toolCallId: "tc-perm-1", title: "bash: git status" },
+          toolCall: toolCallRef,
           options: [
             { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
             {
@@ -205,6 +216,121 @@ function runTurn(id, sessionId, promptText) {
         say(`Selected ${selected}. Done.`);
         setTimeout(() => doFinish(), 20);
       });
+      return;
+    }
+
+    case "permission-slow": {
+      // Like "permission", but the test delays answering the request (via its
+      // ask callback) — the agent goes quiet while the user decides, and the
+      // silence window must not kill the turn for it.
+      const askId = nextPermissionId++;
+      const answer = new Promise((resolve) => {
+        pendingPermissions.set(askId, resolve);
+      });
+      send({
+        jsonrpc: "2.0",
+        id: askId,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { toolCallId: "tc-perm-1", title: "bash: make test" },
+          options: [
+            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+            {
+              optionId: "allow_always",
+              name: "Allow for remainder of this session",
+              kind: "allow_always",
+              _meta: { required_permissions: [{ label: "bash: make test" }] },
+            },
+            { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      });
+      answer.then((outcome) => {
+        const inner = outcome?.outcome;
+        const selected = inner?.optionId;
+        if (inner?.outcome !== "selected") {
+          say("Denied by the user; stopping.");
+          setTimeout(() => doFinish("end_turn"), 20);
+          return;
+        }
+        say(`Selected ${selected}. Done.`);
+        setTimeout(() => doFinish(), 20);
+      });
+      return;
+    }
+
+    case "permission-twice": {
+      // Two actions, same pattern. A session-scoped grant on the first answer
+      // is remembered per session (as real Vibe does), so the second action
+      // runs without a second ask. `allow_once` covers one action only.
+      void (async () => {
+        const grantedPatterns = new Set();
+        const permissionOptions =
+          behaviorModifier === "once-only"
+            ? [
+                { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+                { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+              ]
+            : [
+                { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+                {
+                  optionId: "allow_always",
+                  name: "Allow for remainder of this session",
+                  kind: "allow_always",
+                  _meta: { required_permissions: [{ label: "bash: npm test" }] },
+                },
+                { optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" },
+                { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+              ];
+
+        const askPermission = () =>
+          new Promise((resolve) => {
+            const askId = nextPermissionId++;
+            pendingPermissions.set(askId, resolve);
+            send({
+              jsonrpc: "2.0",
+              id: askId,
+              method: "session/request_permission",
+              params: {
+                sessionId,
+                toolCall: { toolCallId: `tc-perm-${askId}`, title: "bash: npm test" },
+                options: permissionOptions,
+              },
+            });
+          });
+
+        const first = await askPermission();
+        if (first?.outcome?.outcome !== "selected") {
+          say("Denied by the user; stopping.");
+          setTimeout(() => doFinish("end_turn"), 20);
+          return;
+        }
+        // Remember the grant the way Vibe does: session grants cover the
+        // pattern for the rest of the session, allow_once does not.
+        if (first.outcome.optionId === "allow_always") grantedPatterns.add("bash: npm test");
+        toolCall("bash: npm test");
+        say(`First action (selected ${first.outcome.optionId}).`);
+        setTimeout(() => {
+          if (grantedPatterns.has("bash: npm test")) {
+            // No second ask: the session grant covers it.
+            toolCall("bash: npm test");
+            say("Second action ran without asking again. Done.");
+            setTimeout(() => doFinish(), 20);
+            return;
+          }
+          askPermission().then((second) => {
+            if (second?.outcome?.outcome !== "selected") {
+              say("Second action denied; stopping.");
+              setTimeout(() => doFinish("end_turn"), 20);
+              return;
+            }
+            toolCall("bash: npm test");
+            say(`Second action (selected ${second.outcome.optionId}). Done.`);
+            setTimeout(() => doFinish(), 20);
+          });
+        }, 20);
+      })();
       return;
     }
 

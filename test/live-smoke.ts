@@ -51,7 +51,7 @@ if (!trustedRoot) {
 }
 
 const workDir = mkdtempSync(join(trustedRoot, ".vibe-acp-live-"));
-const pool = new VibeAgentPool({ cwd: workDir });
+const pool = new VibeAgentPool({});
 const failures: string[] = [];
 
 async function check(name: string, fn: () => Promise<void>) {

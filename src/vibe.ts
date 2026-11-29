@@ -3,6 +3,7 @@ import { statSync } from "node:fs";
 import { AcpAbortError, AcpError, AcpTimeoutError, type AcpClient } from "./acp-client.ts";
 import {
   AGENT_METHODS,
+  PermissionDeniedError,
   readUsageMeta,
   supportsSessionClose,
   type AcpPermissionOption,
@@ -63,12 +64,6 @@ export interface VibeProgress {
   thoughts: number;
   /** Milliseconds since the agent last sent any update. */
   silentMs: number;
-}
-
-export interface VibeAdjustment {
-  option: "mode" | "model" | "thinking";
-  requested: string;
-  applied: string;
 }
 
 export interface VibeRunResult {
@@ -155,6 +150,19 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
   let agent: VibeRunResult["agent"];
   let closeSupported = false;
   let authMethodCount = 0;
+  let release: (() => void) | undefined;
+  /** Set when the user rejects a permission with a reason; ends the turn. */
+  let permissionRejection: string | undefined;
+
+  // The run's own abort, driven by the caller's signal or by a permission
+  // rejection with feedback. It reaches the agent as session/cancel, so the
+  // turn stops on the Vibe side and stops spending tokens.
+  const abortController = new AbortController();
+  const onExternalAbort = () => abortController.abort();
+  if (options.signal) {
+    if (options.signal.aborted) abortController.abort();
+    else options.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
 
   const onUpdate = (update: AcpSessionUpdate): void => {
     const kind = update.sessionUpdate;
@@ -266,15 +274,15 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
       return cancelledResult({ text, toolCalls, usage, thoughts, stage, lastUpdateAt, sessionId, agent, modeApplied, startedAt, truncated: textTruncated, cwd: options.cwd, stopReason: "cancelled", toolCount: toolCalls.length, filesTouched });
     }
 
-    options.pool.begin(options.cwd);
     const acquired = await options.pool.acquire(options.cwd);
+    release = acquired.release;
     client = acquired.client;
     agent = { name: acquired.init.agentInfo?.name, version: acquired.init.agentInfo?.version };
     authMethodCount = acquired.init.authMethods?.length ?? 0;
     closeSupported = supportsSessionClose(acquired.init);
 
     const session = await client.newSession(options.cwd, {
-      signal: options.signal,
+      signal: abortController.signal,
       timeoutMs: CONTROL_TIMEOUT_MS,
     });
     sessionId = session.sessionId;
@@ -282,19 +290,42 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
     // permission requests to this run's handlers.
     options.pool.registerSession(sessionId, {
       onUpdate,
-      onPermission: (request) =>
-        decidePermission(request, permission, options.ask, (id) => toolTitles.get(id), options.signal),
+      onPermission: async (request) => {
+        try {
+          return await decidePermission(
+            request,
+            permission,
+            options.ask,
+            (id) => toolTitles.get(id),
+            abortController.signal,
+          );
+        } catch (error) {
+          if (error instanceof PermissionDeniedError) {
+            // The user rejected with a reason. This handler's answer below is
+            // "cancelled" (Vibe takes a different approach or stops), but the
+            // feedback must not be dropped: record it and abort the run, so
+            // session/cancel reaches the agent and the feedback lands in the
+            // result the model reads.
+            permissionRejection = error.message;
+            abortController.abort();
+            return { outcome: "cancelled" };
+          }
+          throw error;
+        }
+      },
     });
 
     if (options.mode) {
-      modeApplied = await applyMode(client, session.sessionId, options.mode, { signal: options.signal });
+      modeApplied = await applyMode(client, session.sessionId, options.mode, {
+        signal: abortController.signal,
+      });
     }
 
     let stopReason = "end_turn";
     let cancelled = false;
     try {
       const result = await client.prompt(sessionId, options.prompt, {
-        signal: options.signal,
+        signal: abortController.signal,
         timeoutMs,
         silenceMs: options.silenceMs ?? SILENCE_MS,
       });
@@ -312,6 +343,12 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
       if (heartbeat) clearInterval(heartbeat);
     }
 
+    // A rejection with feedback arrives via the abort above (the agent's own
+    // "cancelled" answer is the stop reason); report the reason, not silence.
+    if (permissionRejection) {
+      text = permissionRejection;
+    }
+
     return {
       text: text.trim(),
       truncated: textTruncated,
@@ -320,7 +357,7 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
       filesTouched: [...filesTouched],
       mode: modeApplied,
       sessionId,
-      stopReason,
+      stopReason: permissionRejection ? "permission_rejected" : stopReason,
       cancelled,
       agent,
       usage,
@@ -331,6 +368,10 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
     // A cancel before the turn starts has no text or stop reason to report,
     // but it is still a cancellation, not a failure.
     if (error instanceof AcpAbortError) {
+      // The grace window may already have expired on the agent side, in which
+      // case it never saw our session/cancel: tell it to stop anyway, so the
+      // turn does not keep spending tokens on a turn the user stopped.
+      if (sessionId && client) client.cancel(sessionId);
       return cancelledResult({
         text,
         toolCalls,
@@ -358,8 +399,19 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
     throw explainTurnError(error, authMethodCount, { stage, silentMs: Date.now() - lastUpdateAt });
   } finally {
     if (heartbeat) clearInterval(heartbeat);
+    if (options.signal) options.signal.removeEventListener("abort", onExternalAbort);
     if (sessionId) options.pool.unregisterSession(sessionId);
-    if (options.pool) options.pool.end(options.cwd);
+    if (sessionId && client && closeSupported && !client.isExited) {
+      // The warm process is kept, but this ACP session is not: close it so the
+      // agent drops the conversation history, tool state and the
+      // session-cumulative usage counters instead of holding them for the
+      // 30-minute warm window. Best effort — the 5 s budget is inside the
+      // client, and a dead client swallows the error.
+      void client
+        .closeSession(sessionId)
+        .catch(() => undefined);
+    }
+    release?.();
   }
 }
 
@@ -438,10 +490,14 @@ async function applyMode(
 /**
  * Decide one ACP permission request under the call's `permission` policy.
  *
- * `ask` is bridged to OpenCode's permission UI (see index.ts), which offers
- * approve once / for session / always. The session-scoped Vibe grant is
- * selected so the same pattern is not asked twice; the permanent variants
- * rewrite `~/.vibe/config.toml` and are never selected from here.
+ * `ask` is bridged to OpenCode's permission UI (see index.ts). A user rejection
+ * with feedback (a `Tool.Error` from `ctx.permission.assert`) is thrown, so the
+ * turn ends and the model sees the reason; a plain rejection cancels the
+ * request, which is how the user tells Vibe to take a different approach.
+ *
+ * The session-scoped Vibe grant is selected on approval, so the same pattern is
+ * not asked twice; the permanent variants rewrite `~/.vibe/config.toml` and
+ * are never selected from here.
  */
 export async function decidePermission(
   request: AcpPermissionRequest,
@@ -465,25 +521,70 @@ export async function decidePermission(
 
   if (!ask) return { outcome: "cancelled" };
   const call = request.toolCall;
+  // vibe-acp 3.1.x sends the request with only a `toolCallId` (the ACP library
+  // drops null fields), so the action name usually comes from the option's
+  // `required_permissions` labels or from the streamed tool title — not from
+  // `call.title`, which is frequently absent.
+  const labels = permissionLabels(allow);
+  const streamed = call?.toolCallId ? toolTitle(call.toolCallId)?.title?.trim() : undefined;
   const title =
-    sanitize(call?.title ?? "").trim() || (call?.toolCallId ? toolTitle(call.toolCallId)?.title : "") ||
-    "a Vibe action";
-  if (!call?.title) {
-    // Vibe sends the request with only a toolCallId; the concrete pattern it
-    // wants only exists in the option's metadata. Decline unidentified calls
-    // instead of asking the user to approve a mystery.
+    call?.title?.trim() ||
+    labels[0] ||
+    streamed ||
+    (call?.toolCallId ? `tool ${call.toolCallId}` : undefined);
+  if (!title) {
+    // No title on the request, no labels on the option, nothing streamed: we
+    // would be asking the user to approve a mystery. Decline it instead.
     return { outcome: "cancelled" };
   }
   const scope = grant
     ? `Approve for the rest of this Vibe session? ("${sanitize(grant.name ?? grant.optionId)}")`
     : "Approve once?";
-  const approved = await ask({
-    title: "Vibe wants to act",
-    message: [title, ...permissionLabels(allow), scope].join("\n\n"),
-  });
-  return approved && !signal?.aborted
-    ? { outcome: "selected", optionId: allow.optionId }
-    : { outcome: "cancelled" };
+  try {
+    const approved = await ask({
+      title: "Vibe wants to act",
+      message: [truncateForPrompt(title), ...labels.map(truncateForPrompt), scope].join("\n\n"),
+    });
+    return approved && !signal?.aborted
+      ? { outcome: "selected", optionId: allow.optionId }
+      : { outcome: "cancelled" };
+  } catch (error) {
+    if (isPermissionRejectionWithFeedback(error)) {
+      // The user rejected with a reason. It must reach the model, not be
+      // dropped: rethrow and let runVibeTask end the turn with it.
+      throw new PermissionDeniedError(explainPermissionRejection(error));
+    }
+    // Plain rejection: the user wants this action refused, and Vibe's own
+    // policy decides what it does next (usually "provide an alternative").
+    return { outcome: "cancelled" };
+  }
+}
+
+/**
+ * OpenCode's permission contract: a deny rule or a rejection *with feedback*
+ * rejects `assert` with a `Tool.Error` carrying the reason. Match it by the
+ * class name rather than `instanceof`, because the server and the plugin
+ * process load their own copies of the SDK.
+ */
+function isPermissionRejectionWithFeedback(error: unknown): boolean {
+  return error instanceof Error && error.name === "Tool.Error";
+}
+
+function explainPermissionRejection(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return `The user rejected Vibe's permission request${message ? `: ${truncateForPrompt(message)}` : ""}. ` +
+    "Do not retry the refused action; if the task still needs it, explain why and let the user decide.";
+}
+
+/**
+ * Agent-controlled text (titles, labels) is untrusted display content: cap it
+ * before it reaches the permission UI, where an oversized or UI-mimicking
+ * title is a spoofing/DoS vector, and before it is copied into progress
+ * results.
+ */
+function truncateForPrompt(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length > 240 ? `${trimmed.slice(0, 237)}...` : trimmed;
 }
 
 function pickSessionGrant(
@@ -595,7 +696,7 @@ export function assertDirectory(cwd: string): void {
   throw new VibeAcpError(`working directory "${cwd}" is not a directory`);
 }
 
-function clampTimeoutSeconds(seconds: number | undefined): number {
+export function clampTimeoutSeconds(seconds: number | undefined): number {
   if (seconds === undefined || !Number.isFinite(seconds)) return DEFAULT_TIMEOUT_SECONDS;
   return Math.min(MAX_TIMEOUT_SECONDS, Math.max(MIN_TIMEOUT_SECONDS, Math.round(seconds)));
 }

@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { execSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 
@@ -50,12 +50,17 @@ interface SessionHandlers {
 export interface AcquiredAgent {
   client: AcpClient;
   init: AcpInitializeResult;
+  /**
+   * Drop this caller's ref. Call exactly once when the turn ends; when the
+   * last ref goes and nothing else is running, the idle timer reclaims the
+   * process.
+   */
+  release: () => void;
 }
 
 export interface PoolOptions {
   command?: string;
   args?: string[];
-  cwd: string;
   maxProcesses?: number;
   idleMs?: number;
   clientName?: string;
@@ -85,8 +90,28 @@ interface RegistryRecord {
 function readRegistry(): Record<string, RegistryRecord> {
   try {
     const raw = readFileSync(registryPath(), "utf8");
-    const parsed = JSON.parse(raw) as Record<string, RegistryRecord>;
-    return parsed && typeof parsed === "object" ? parsed : {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    // The file is user-writable; validate every field that later reaches
+    // process.kill or ps. A bad row is dropped, never trusted.
+    const out: Record<string, RegistryRecord> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== "object") continue;
+      const record = value as Partial<RegistryRecord>;
+      const pid = typeof record.pid === "number" && Number.isInteger(record.pid) ? record.pid : NaN;
+      const serverPid =
+        typeof record.serverPid === "number" && Number.isInteger(record.serverPid)
+          ? record.serverPid
+          : NaN;
+      if (pid <= 1 || serverPid <= 1) continue;
+      out[key] = {
+        pid,
+        serverPid,
+        cwd: typeof record.cwd === "string" ? record.cwd : "",
+        createdAt: Number.isFinite(record.createdAt) ? (record.createdAt as number) : 0,
+      };
+    }
+    return out;
   } catch {
     return {};
   }
@@ -97,10 +122,10 @@ function writeRegistry(records: Record<string, RegistryRecord>): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp.${process.pid}`;
   writeFileSync(tmp, JSON.stringify(records, null, 2));
-  rmSync(path, { force: true });
   try {
-    // Atomic rename over the tmp file so a concurrent reader never sees
-    // half-written JSON.
+    // Rename directly over the existing file: atomic on POSIX, and no window
+    // in which a concurrent reader sees the file missing. (Deleting first
+    // would turn an atomic replace into a delete+create.)
     renameSync(tmp, path);
   } catch {
     rmSync(tmp, { force: true });
@@ -108,6 +133,7 @@ function writeRegistry(records: Record<string, RegistryRecord>): void {
 }
 
 function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -121,18 +147,26 @@ function pidAlive(pid: number): boolean {
  * A pid can be recycled by the OS for an unrelated process after the agent
  * dies; verifying the command line before killing is what makes reaping a
  * crashed server's orphans safe. Unknown/undecodable answers are "no".
+ *
+ * Runs in a worker-friendly spawn so a sweep row never blocks the server's
+ * event loop; `ps` is POSIX-only, on Windows the check simply fails safe.
  */
-function isVibeProcess(pid: number): boolean {
-  try {
-    const command = execSync(`ps -o command= -p ${pid}`, {
-      encoding: "utf8",
+function isVibeProcess(pid: number): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 1) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const child = spawn("ps", ["-o", "command=", "-p", String(pid)], {
       stdio: ["ignore", "pipe", "ignore"],
-      timeout: 3_000,
-    }).trim();
-    return /vibe[\s-]acp|vibe_acp|acp\.entrypoint|mistral_vibe/i.test(command);
-  } catch {
-    return false;
-  }
+    });
+    let out = "";
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+    });
+    child.on("error", () => resolve(false));
+    // 'close' passes (code, signal) — the command line comes from stdout.
+    child.on("close", (code) => {
+      resolve(code === 0 && /vibe[\s-]acp|vibe_acp|acp\.entrypoint|mistral_vibe/i.test(out));
+    });
+  });
 }
 
 /**
@@ -151,15 +185,24 @@ export class VibeAgentPool {
    * fan out to the handler that owns the session id in flight.
    */
   private readonly sessionHandlers = new Map<string, SessionHandlers>();
-  /** In-flight creations per cwd, so concurrent acquires share one spawn. */
-  private readonly creating = new Map<string, Promise<AcquiredAgent>>();
+  /**
+   * In-flight creations per cwd, so concurrent acquires share one spawn. The
+   * creation resolves to the entry so each caller can take its own ref.
+   */
+  private readonly creating = new Map<
+    string,
+    Promise<{ client: AcpClient; init: AcpInitializeResult; entry: Entry }>
+  >();
   private sweepTimer?: NodeJS.Timeout;
-  private sweepLastAt = 0;
   private readonly options: PoolOptions;
 
   constructor(options: PoolOptions) {
     this.options = options;
-    if (!options.ephemeral) this.sweepOrphansAtStartup();
+    if (!options.ephemeral) {
+      // Async and after the first tick: the sweep shells out to `ps` per stale
+      // row, and a server startup must not stall on it.
+      setTimeout(() => void this.sweepOrphansAtStartup(), 0);
+    }
     this.sweepTimer = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS);
     this.sweepTimer.unref?.();
   }
@@ -175,8 +218,13 @@ export class VibeAgentPool {
   /**
    * Get a warm, initialized agent for `cwd`, creating one if needed. Returns
    * the client plus the handshake result the pool already obtained (so callers
-   * do not re-run `initialize`). The caller must either run a prompt (which
-   * takes a ref via `begin`) or call `end` to let the idle timer reclaim it.
+   * do not re-run `initialize`).
+   *
+   * The caller is given a ref for the duration of its turn: the returned
+   * `release` must be called exactly once, when the turn ends (success,
+   * failure, or cancel). While a ref is held the idle timer and LRU eviction
+   * can never take the process, so one call's end can never kill a sibling
+   * call on the same process.
    *
    * Concurrent acquires for the same cold cwd share one in-flight creation
    * instead of each spawning a process.
@@ -187,14 +235,19 @@ export class VibeAgentPool {
     const existing = this.entries.get(key);
     if (existing && !existing.client.isExited) {
       existing.lastUsedAt = Date.now();
-      return { client: existing.client, init: existing.init };
+      this.hold(existing);
+      return { client: existing.client, init: existing.init, release: () => this.release(key, existing) };
     }
     if (existing) this.remove(key);
 
     const inFlight = this.creating.get(key);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      const acquired = await inFlight;
+      this.hold(acquired.entry);
+      return { client: acquired.client, init: acquired.init, release: () => this.release(key, acquired.entry) };
+    }
 
-    const creation = (async (): Promise<AcquiredAgent> => {
+    const creation = (async (): Promise<{ client: AcpClient; init: AcpInitializeResult; entry: Entry }> => {
       if (this.entries.size >= this.maxProcesses) this.evictLru();
 
       const client = this.spawn(key);
@@ -228,20 +281,27 @@ export class VibeAgentPool {
         );
       }
 
-      this.register(client.pid, key);
-      this.entries.set(key, {
+      const entry: Entry = {
         client,
         cwd: key,
         active: 0,
         lastUsedAt: Date.now(),
         init,
-      });
+      };
+      this.register(client.pid, key);
+      this.entries.set(key, entry);
       this.creating.delete(key);
-      return { client, init };
+      return { client, init, entry };
     })();
 
     this.creating.set(key, creation);
-    return creation;
+    const created = await creation;
+    this.hold(created.entry);
+    return {
+      client: created.client,
+      init: created.init,
+      release: () => this.release(key, created.entry),
+    };
   }
 
   private spawn(cwd: string): AcpClient {
@@ -280,10 +340,8 @@ export class VibeAgentPool {
     this.sessionHandlers.delete(sessionId);
   }
 
-  /** Take a ref for one in-flight prompt on `cwd`. */
-  begin(cwd: string): void {
-    const entry = this.entries.get(resolvePath(cwd));
-    if (!entry) return;
+  /** Take one ref for an in-flight turn on this entry. */
+  private hold(entry: Entry): void {
     entry.active += 1;
     entry.lastUsedAt = Date.now();
     if (entry.idleTimer) {
@@ -296,10 +354,8 @@ export class VibeAgentPool {
    * Drop one ref. When the last ref goes and the process is otherwise idle,
    * the idle timer starts; when it fires, the process is torn down.
    */
-  end(cwd: string): void {
-    const key = resolvePath(cwd);
-    const entry = this.entries.get(key);
-    if (!entry) return;
+  private release(key: string, entry: Entry): void {
+    if (this.entries.get(key) !== entry) return; // entry already torn down
     entry.active = Math.max(0, entry.active - 1);
     entry.lastUsedAt = Date.now();
     if (entry.active === 0) this.armIdle(key, entry);
@@ -362,8 +418,8 @@ export class VibeAgentPool {
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = undefined;
       // Only reclaim if nothing started in the meantime and the process is
-      // still ours. A new prompt takes a ref before it can race this.
-      if (entry.active === 0) void this.teardown(key, entry);
+      // still ours. A new prompt holds a ref before it can race this.
+      if (entry.active === 0) void this.teardown(key, entry).catch(() => undefined);
     }, this.idleMs);
     entry.idleTimer.unref?.();
   }
@@ -384,7 +440,7 @@ export class VibeAgentPool {
       if (entry.active > 0) continue; // Never evict a process mid-prompt.
       if (!oldest || entry.lastUsedAt < oldest.entry.lastUsedAt) oldest = { key, entry };
     }
-    if (oldest) void this.teardown(oldest.key, oldest.entry);
+    if (oldest) void this.teardown(oldest.key, oldest.entry).catch(() => undefined);
   }
 
   private remove(key: string): void {
@@ -420,17 +476,16 @@ export class VibeAgentPool {
    * is dead are always garbage-collected. A `vibe-acp` the user started by
    * hand never appears in the registry and is never touched.
    */
-  private sweepOrphansAtStartup(): void {
+  private async sweepOrphansAtStartup(): Promise<void> {
     const records = readRegistry();
     let changed = false;
     const keep: Record<string, RegistryRecord> = {};
     for (const [key, record] of Object.entries(records)) {
-      const serverAlive = pidAlive(record.serverPid);
-      if (!serverAlive) {
+      if (!pidAlive(record.serverPid)) {
         changed = true; // the owning server is gone: drop the row
         // The agent may have outlived the crash. Only kill it when we can
         // still prove it is one of ours.
-        if (pidAlive(record.pid) && isVibeProcess(record.pid)) {
+        if (pidAlive(record.pid) && (await isVibeProcess(record.pid))) {
           killGroup(record.pid, "SIGKILL");
         }
         continue;

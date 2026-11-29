@@ -55,22 +55,24 @@ test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", asyn
 
   const dead = await deadPid();
 
-  // (a) a real vibe-acp, if available on PATH; otherwise a stand-in whose
-  // command line still matches the vibe detector.
-  const vibe = spawn("vibe-acp", [], {
-    cwd: scratch,
-    stdio: "ignore",
-    detached: true,
+  // (a) a real vibe-acp, if available on PATH. Spawn can fail asynchronously
+  // (ENOENT) — race the error event so the advertised skip path is reachable.
+  const vibe = spawn("vibe-acp", [], { cwd: scratch, stdio: "ignore", detached: true });
+  const vibeStarted = await new Promise<boolean>((resolve) => {
+    vibe.once("spawn", () => resolve(true));
+    vibe.once("error", () => resolve(false));
   });
-  await new Promise<void>((r) => vibe.once("spawn", () => r()));
-  if (!vibe.pid) {
+  if (!vibeStarted || !vibe.pid) {
     t.skip("vibe-acp not spawnable in this environment");
     return;
   }
 
   // (b) a process whose command line is unmistakably not vibe.
   const other = spawn("sleep", ["120"], { cwd: scratch, stdio: "ignore", detached: true });
-  await new Promise<void>((r) => other.once("spawn", () => r()));
+  await new Promise<void>((resolve) => {
+    other.once("spawn", () => resolve());
+    other.once("error", () => resolve());
+  });
   if (!other.pid) {
     vibe.kill("SIGKILL");
     t.skip("could not spawn a stand-in process");
@@ -83,8 +85,9 @@ test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", asyn
   };
   writeFileSync(registryPath(), JSON.stringify(records, null, 2));
 
-  // Constructing the pool runs the startup sweep.
-  const pool = new VibeAgentPool({ cwd: scratch });
+  // Constructing the pool runs the startup sweep (one tick later; async since
+  // it shells out to `ps` per stale row).
+  const pool = new VibeAgentPool({});
 
   await Promise.all([waitExit(vibe, 4000), waitExit(other, 200)]);
   await pool.disposeAll();
