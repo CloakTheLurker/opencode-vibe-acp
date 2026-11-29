@@ -163,8 +163,8 @@ export default Plugin.define({
             signal: context.signal,
             ask:
               permission === "ask"
-                ? ({ title, message }) =>
-                    askViaPermission(ctx, context, title, message)
+                ? ({ title, resourceTitle, message }) =>
+                    askViaPermission(ctx, context, title, resourceTitle, message)
                 : undefined,
             onProgress: (progress) => {
               // Coalesced upstream: stage changes plus ~1/s. The call may
@@ -230,14 +230,15 @@ export default Plugin.define({
  * The mapped action is custom (`vibe`) with a resource built from Vibe's
  * action title, because Vibe's permission model does not line up with
  * OpenCode's `bash`/`edit` rules. The title is agent-controlled and is made
- * LITERAL (glob metacharacters stripped) before it becomes the resource:
- * OpenCode's saved allow-rules are pattern-matched, and Vibe's own labels
- * legitimately carry wildcards ("npm test *"). Without this, an
- * attacker-influenced title could save a grant wider than what the user
- * approved. Unmatched rules resolve to `ask`, so the prompt UI still works.
- * "Always" saves that (literal) pattern as a durable project rule on the
- * OpenCode side; the Vibe grant the bridge selects is the session-scoped
- * one, never the permanent variant that rewrites `~/.vibe/config.toml`.
+ * LITERAL (wildcard characters stripped, backslashes normalized — the same
+ * way OpenCode's matcher reads it) before it becomes the resource: OpenCode's
+ * saved allow-rules are pattern-matched, and Vibe's own labels legitimately
+ * carry wildcards ("npm test *"). Without this, an attacker-influenced title
+ * could save a grant wider than what the user approved. Unmatched rules
+ * resolve to `ask`, so the prompt UI still works. "Always" saves that
+ * (literal) pattern as a durable project rule on the OpenCode side; the Vibe
+ * grant the bridge selects is the session-scoped one, never the permanent
+ * variant that rewrites `~/.vibe/config.toml`.
  *
  * A rejection *with feedback* (a deny rule, or the user typing a reason)
  * rejects `assert` with a `Tool.Error`; that is rethrown so the run ends and
@@ -245,26 +246,35 @@ export default Plugin.define({
  * this request and lets Vibe take a different approach.
  */
 export function vibeResource(title: string): string {
-  // Literalize: OpenCode's saved allow-rules are pattern-matched with * and ?,
-  // and Vibe's own labels legitimately carry wildcards ("npm test *"). Strip
-  // them so the saved rule matches only the string the user saw and approved,
-  // never a wider pattern. Only the real wildcards are stripped, so the
-  // saved rule stays as close to the displayed title as possible.
-  const literal = title.replace(/[*?]/g, "").trim();
-  // A title of pure wildcards would leave an empty literal; falling back to
-  // the raw title would save a match-everything rule, so use a placeholder
-  // that matches nothing — such an action is always asked about, never
-  // pre-approved.
+  // Literalize: OpenCode's matcher (Wildcard.match) normalizes backslashes to
+  // slashes BEFORE matching, treats `*` (zero or more, incl. `/`) and `?`
+  // (exactly one) as whole-value wildcards, and every other character
+  // literally. Do the same normalization and strip the wildcards, so a saved
+  // rule matches exactly the canonical string the user saw — never a
+  // backslash variant, never a wildcard expansion. Vibe's own labels
+  // legitimately carry wildcards ("npm test *"); an attacker-influenced title
+  // must not be able to save a grant wider than what was approved.
+  const literal = title.replaceAll("\\", "/").replace(/[*?]/g, "").trim();
+  // A title of pure wildcards (or backslashes) would leave an empty literal;
+  // falling back to the raw title would save a match-everything rule, so use
+  // a placeholder that matches nothing — such an action is always asked
+  // about, never pre-approved.
   return `vibe: ${literal || "(unnamed action)"}`;
 }
 
-async function askViaPermission(
+// Exported for the test suite (a fake ctx exercises the assert contract and
+// the Tool.Error rethrow without a live server).
+export async function askViaPermission(
   ctx: PluginContext,
   context: { sessionID: string; agent: string; messageID: string; id: string },
   title: string,
+  resourceTitle: string | undefined,
   message: string,
 ): Promise<boolean> {
-  const resource = vibeResource(title);
+  // The resource is the FULL action name (decidePermission bounded it at
+  // RESOURCE_TITLE_LIMIT), not the display-truncated title: two distinct long
+  // actions that share a 240-char display prefix must not become one resource.
+  const resource = vibeResource(resourceTitle ?? title);
   try {
     await ctx.permission.assert({
       sessionID: context.sessionID,
@@ -288,7 +298,10 @@ async function askViaPermission(
   }
 }
 
-async function resolveSessionCwd(
+// Exported for the test suite (the branch logic — Windows rejection, `@`
+// strip, relative resolution, the session-lookup fallback — is otherwise
+// only reachable through a live server).
+export async function resolveSessionCwd(
   ctx: PluginContext,
   sessionID: string,
   requested: string | undefined,

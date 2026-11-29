@@ -323,7 +323,13 @@ export class VibeAgentPool {
     const creation = (async (): Promise<{ client: AcpClient; init: AcpInitializeResult; entry: Entry }> => {
       let client: AcpClient | undefined;
       try {
-        if (this.entries.size >= this.maxProcesses) this.evictLru();
+        // The LRU cap is soft: concurrent cold starts each see only settled
+        // entries at the top of their own creation, so count the in-flight
+        // creations too (this one is not in the map yet — it is set right
+        // after the IIFE is created, in the same tick). Without this, N
+        // concurrent cold acquires at the cap would each skip the eviction
+        // and overshoot by N-1 processes (160-280 MB each).
+        if (this.entries.size + this.creating.size >= this.maxProcesses) this.evictLru();
 
         client = this.spawn(key);
         let init: AcpInitializeResult;
@@ -555,8 +561,11 @@ export class VibeAgentPool {
 
   /**
    * Periodic: drop entries whose process has exited, so the map never holds a
-   * dead client. The orphan reaping itself only happens at startup, against
-   * the pid registry, so this tick stays cheap and side-effect-free.
+   * dead client, and enforce the soft LRU cap — concurrent cold starts can
+   * overshoot it by more than the top-of-creation eviction can correct (when
+   * every settled entry is busy, nothing is evictable yet). This tick runs on
+   * every acquire, so an overshoot is trimmed at the next call. The orphan
+   * reaping itself only happens at startup, against the pid registry.
    */
   private sweep(): void {
     for (const [key, entry] of [...this.entries]) {
@@ -565,6 +574,7 @@ export class VibeAgentPool {
         this.unregister(entry.client.pid);
       }
     }
+    if (this.entries.size > this.maxProcesses) this.evictLru();
   }
 
   /**
@@ -586,9 +596,13 @@ export class VibeAgentPool {
    */
   private async sweepOrphansAtStartup(): Promise<void> {
     for (const file of registryFiles()) {
+      if (this.closed) return; // the pool is unloading; do not act on shared
+      // files (or hold `ps` children) after the plugin announced it is gone —
+      // the next server startup will finish the sweep.
       if (file === this.registryFile) continue; // our own file: we manage its lifetime
       const records = readRegistryFile(file);
       for (const [key, record] of Object.entries(records)) {
+        if (this.closed) return; // can take a while (one `ps` per dead row)
         if (pidAlive(record.serverPid)) continue; // that server is alive; it owns the row
         // The owning server is gone: the row is garbage, and the agent may
         // have outlived the crash. Only kill it when we can still prove it is

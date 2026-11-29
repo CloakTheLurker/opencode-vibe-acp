@@ -6,8 +6,9 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { VibeAgentPool, type VibeMode, type VibePermission } from "../src/pool.ts";
-import { runVibeTask, VibeAcpError, pathFromTitle, type PermissionAsk } from "../src/vibe.ts";
-import { isCompatibleAgentVersion, parseSemver } from "../src/protocol.ts";
+import { runVibeTask, VibeAcpError, pathFromTitle, decidePermission, type PermissionAsk } from "../src/vibe.ts";
+import { isCompatibleAgentVersion, parseSemver, type AcpPermissionRequest } from "../src/protocol.ts";
+import { vibeResource, askViaPermission, resolveSessionCwd } from "../index.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE_AGENT = join(here, "fake-agent.mjs");
@@ -473,12 +474,11 @@ test("pathFromTitle: pulls the path out of edit/write titles only", () => {
   assert.equal(pathFromTitle("read", "Open src/foo.py"), undefined, "read kinds ignored");
 });
 
-test("vibeResource: the resource is the action, literalized (no wildcards)", async () => {
+test("vibeResource: the resource is the action, literalized (no wildcards)", () => {
   // The regression this guards: the resource used to be the fixed heading,
   // so one "always" approved every Vibe action. It must be the action — and
   // with OpenCode's wildcard characters stripped, so a saved rule cannot
   // match more than the user saw (Vibe's own labels end in " *").
-  const { vibeResource } = await import("../index.ts");
   assert.equal(vibeResource("bash: git status"), "vibe: bash: git status");
   assert.equal(vibeResource("Vibe wants to act"), "vibe: Vibe wants to act");
   // Vibe's session patterns carry a trailing wildcard: it must not survive
@@ -494,6 +494,98 @@ test("vibeResource: the resource is the action, literalized (no wildcards)", asy
   assert.equal(vibeResource("****??"), "vibe: (unnamed action)");
   // Ordinary punctuation is untouched, so rules stay close to what was shown.
   assert.equal(vibeResource("bash: pip install requests"), "vibe: bash: pip install requests");
+});
+
+test("vibeResource: backslashes are normalized like the matcher, not left to widen", () => {
+  // OpenCode's Wildcard.match normalizes backslashes to slashes on BOTH the
+  // pattern and the input before matching. If the resource kept a raw
+  // backslash, a saved rule would match a slash-variant the user never saw.
+  // Normalize the same way the matcher does, so the saved rule is exactly
+  // the canonical string.
+  assert.equal(vibeResource("fetching from C:\\corp\\share"), "vibe: fetching from C:/corp/share");
+  assert.equal(vibeResource("edit /a/b\\c.txt"), "vibe: edit /a/b/c.txt");
+  // A title of only backslashes normalizes to slashes — a real literal that
+  // matches only itself (the placeholder is reserved for the empty case).
+  assert.equal(vibeResource("\\"), "vibe: /");
+  assert.equal(vibeResource("\\\\"), "vibe: //");
+});
+
+test("the permission resource keeps full long actions distinct (not display-truncated)", () => {
+  // The display title is truncated at 240 chars for the UI. The RESOURCE must
+  // NOT be that truncated string: two distinct long actions sharing a 240-char
+  // prefix would otherwise merge into one resource, and a single "always"
+  // would pre-approve both. decidePermission now passes the full name (capped
+  // well above the display limit) as resourceTitle.
+  const prefix = "bash: npm install " + "x".repeat(237);
+  const a = `${prefix}-alpha`;
+  const b = `${prefix}-beta`;
+  // The full-name resource distinguishes them…
+  assert.notEqual(vibeResource(a), vibeResource(b));
+  // …but the old display-truncation (240) would have merged them.
+  const trunc = (s: string) => (s.length > 240 ? `${s.slice(0, 237)}...` : s);
+  assert.equal(trunc(a), trunc(b));
+  assert.equal(vibeResource(trunc(a)), vibeResource(trunc(b)));
+});
+
+test("askViaPermission: a Tool.Error rejection is rethrown, a plain one is not", async () => {
+  // The bridge's contract (verified against the SDK's assert docstring): a
+  // rejection *with feedback* (deny rule, or typed reason) rejects with a
+  // Tool.Error and must be rethrown so the run ends and the model reads the
+  // reason; a plain rejection resolves to false (cancel this request).
+  const feedback = new Error("no — not the prod database");
+  feedback.name = "Tool.Error";
+
+  // 1) feedback → rethrown (same error, so the message survives).
+  await assert.rejects(
+    askViaPermission(
+      { permission: { assert: async () => { throw feedback; } } } as never,
+      { sessionID: "s", agent: "a", messageID: "m", id: "i" },
+      "bash: git push",
+      "bash: git push",
+      "Vibe wants to act",
+    ),
+    (error: unknown) => error === feedback,
+  );
+
+  // 2) plain rejection → false.
+  const plain = await askViaPermission(
+    { permission: { assert: async () => { throw new Error("denied"); } } } as never,
+    { sessionID: "s", agent: "a", messageID: "m", id: "i" },
+    "bash: git push",
+    "bash: git push",
+    "Vibe wants to act",
+  );
+  assert.equal(plain, false);
+
+  // 3) approval → true.
+  const ok = await askViaPermission(
+    { permission: { assert: async () => {} } } as never,
+    { sessionID: "s", agent: "a", messageID: "m", id: "i" },
+    "bash: git push",
+    "bash: git push",
+    "Vibe wants to act",
+  );
+  assert.equal(ok, true);
+});
+
+test("resolveSessionCwd: absolute, relative, @-strip, and Windows rejection", async () => {
+  // A minimal ctx: sessionDirectory falls back to ctx.location.directory when
+  // the session lookup fails (the offline case).
+  const ctx = {
+    location: { directory: "/proj/root" },
+    session: { get: async () => { throw new Error("no session"); } },
+  } as unknown as Parameters<typeof resolveSessionCwd>[0];
+
+  // Absolute path: used as-is.
+  assert.equal(await resolveSessionCwd(ctx, "s", "/abs/path"), "/abs/path");
+  // Relative path: resolved against the session (fallback) directory.
+  assert.equal(await resolveSessionCwd(ctx, "s", "sub/dir"), "/proj/root/sub/dir");
+  // A leading @ is stripped (built-in tools accept it; a custom tool must not).
+  assert.equal(await resolveSessionCwd(ctx, "s", "@abs"), "/proj/root/abs");
+  // A Windows drive path can never exist on POSIX: rejected loudly.
+  await assert.rejects(resolveSessionCwd(ctx, "s", "C:\\repo"), /Windows path/i);
+  // No path: the session (fallback) directory.
+  assert.equal(await resolveSessionCwd(ctx, "s", undefined), "/proj/root");
 });
 
 test("permission ask: the title the bridge sees is the action, not the heading", async () => {
@@ -526,6 +618,57 @@ test("permission ask: with no wire title and no labels, the streamed tool title 
   assert.equal(askCalls[0]!.title, "bash: git status", "the streamed tool title names the action");
   assert.match(result.text, /Selected allow_always/, "the turn completed on the approval");
   await pool.disposeAll();
+});
+
+test("a permission request packed with the final response is not asked to the user", async () => {
+  // The agent packs the turn's final prompt response and a fresh
+  // request_permission (same session) into one pipe read — off-spec, but the
+  // client must not open a real host permission prompt for a run that is one
+  // microtask from done: the run's unregister must land first, and the packed
+  // request must be answered "cancelled" without reaching the user.
+  const { pool, askCalls, promise } = run("permission-packturn", { permission: "ask" });
+  const result = await promise;
+  assert.match(result.text, /Wrapping up/, "the turn completed normally");
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(askCalls.length, 0, "the packed request never reached the host prompt");
+  await pool.disposeAll();
+});
+
+test("decidePermission: long actions keep their full name in the resource, not the display cut", async () => {
+  // The display title is truncated at 240 for the UI. The RESOURCE must be
+  // the full action name (decidePermission passes it as resourceTitle, capped
+  // well above the display limit): two distinct long actions sharing a 240
+  // char prefix must not merge into one resource, or one "always" would
+  // pre-approve both.
+  const long = `bash: npm install ${"x".repeat(300)}`; // 316 chars, past the 240 display cut
+  const asks: PermissionAsk[] = [];
+  const request: AcpPermissionRequest = {
+    sessionId: "s",
+    toolCall: { toolCallId: "tc-1", title: long },
+    options: [
+      { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+      {
+        optionId: "allow_always",
+        name: "Allow for remainder of this session",
+        kind: "allow_always",
+        _meta: { required_permissions: [{ label: long }] },
+      },
+    ],
+  };
+  const outcome = await decidePermission(
+    request,
+    "ask",
+    (ask) => {
+      asks.push(ask);
+      return Promise.resolve(true);
+    },
+    () => undefined,
+  );
+  assert.equal(outcome.outcome, "selected");
+  assert.equal(asks.length, 1);
+  assert.equal(asks[0]!.resourceTitle, long, "the resource keeps the full name");
+  assert.ok(asks[0]!.title!.length <= 240, "the display title is truncated");
+  assert.notEqual(asks[0]!.title, asks[0]!.resourceTitle);
 });
 
 test("a long permission decision does not burn the absolute turn budget", async () => {

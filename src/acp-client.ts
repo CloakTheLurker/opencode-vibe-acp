@@ -593,7 +593,22 @@ export class AcpClient {
     const method = typeof message.method === "string" ? message.method : undefined;
 
     if (method && hasId) {
-      void this.onIncomingRequest(message.id as JsonRpcId, method, message.params);
+      // Deferred to the next CHECK phase (a macrotask), not a microtask: the
+      // frames of one pipe read are processed in order, and a response frame
+      // settles the run's prompt. The run's resume — the promise chains back
+      // through the async `request` and `prompt` wrappers and then into the
+      // run's `finally` that unregisters the session — is a microtask chain
+      // that is several hops deep, so a single microtask of deferral would
+      // still run BEFORE it. A macrotask runs only after the whole microtask
+      // queue has drained, so a permission request packed in the SAME read is
+      // handled after the run has unregistered, and is answered "cancelled"
+      // instead of opening a host prompt for a run that is already done.
+      const id = message.id as JsonRpcId;
+      const method2 = method;
+      const params = message.params;
+      setImmediate(() => {
+        void this.onIncomingRequest(id, method2, params);
+      });
       return;
     }
     if (method) {

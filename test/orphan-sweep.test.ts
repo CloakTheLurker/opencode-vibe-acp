@@ -187,3 +187,41 @@ test("orphan sweep: a row registered during the sweep survives it", async (t) =>
   assert.equal(own[String(ownPid)]?.pid, ownPid, "the live row written during the sweep survived");
   acquired.release();
 });
+
+test("the startup sweep does not run after the pool is closed", async (t) => {
+  // A pool that is unloaded before its first event-loop tick must not still
+  // act on the shared registry files: pre-fix, the constructor's setTimeout(0)
+  // sweep ran anyway — rewriting other servers' files (and, for live dead-row
+  // agents, shelling out to `ps` and SIGKILLing) after the plugin had
+  // announced it was gone, and delaying the shutdown. The dead-pid row needs
+  // no `ps` (both pids are dead), so this is deterministic: disposeAll BEFORE
+  // the first tick must leave the foreign row untouched.
+  const regDir = mkdtempSync(join(scratch, "reg-3-"));
+  const savedRegDir = process.env.VIBE_ACP_REGISTRY_DIR;
+  process.env.VIBE_ACP_REGISTRY_DIR = regDir;
+  t.after(() => {
+    if (savedRegDir === undefined) delete process.env.VIBE_ACP_REGISTRY_DIR;
+    else process.env.VIBE_ACP_REGISTRY_DIR = savedRegDir;
+  });
+
+  const dead = await deadPid();
+  const dead2 = await deadPid();
+  writeFileSync(
+    join(regDir, `pids.${dead}.json`),
+    JSON.stringify({
+      [String(dead2)]: { pid: dead2, serverPid: dead, cwd: scratch, createdAt: Date.now() },
+    }),
+  );
+
+  // Construct (schedules the sweep for the next tick) and unload in the SAME
+  // tick: the sweep must see `closed` and bail before it touches the row.
+  const pool = new VibeAgentPool({});
+  await pool.disposeAll();
+
+  // Let the (now-bailed) sweep's tick fire and a beat more.
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(
+    existsSync(join(regDir, `pids.${dead}.json`)),
+    "a closed pool left the foreign registry file untouched",
+  );
+});

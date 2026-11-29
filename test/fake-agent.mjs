@@ -333,6 +333,44 @@ function runTurn(id, sessionId, promptText) {
       return;
     }
 
+    case "permission-packturn": {
+      // Off-spec but observed in the wild: the agent packs the turn's FINAL
+      // prompt response and a fresh request_permission (same session) into a
+      // single pipe read. The client must let the run finish (its microtask
+      // chain unregisters the session) before handling the packed request —
+      // otherwise it opens a real host permission prompt for a run that is
+      // one tick from done.
+      say("Wrapping up.");
+      setTimeout(() => {
+        const askId = nextPermissionId++;
+        const answer = new Promise((resolve) => {
+          pendingPermissions.set(askId, resolve);
+        });
+        // ONE write: both frames, so they land in a single pipe read.
+        const resultLine = JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } },
+        });
+        const askLine = JSON.stringify({
+          jsonrpc: "2.0",
+          id: askId,
+          method: "session/request_permission",
+          params: {
+            sessionId,
+            toolCall: { toolCallId: "tc-perm-pack", title: "bash: git status" },
+            options: permissionOptions(),
+          },
+        });
+        process.stdout.write(`${resultLine}\n${askLine}\n`);
+        answer.then(() => {
+          // The client answered (cancelled: the run is over). Nothing else to
+          // do; the test disposes the pool.
+        });
+      }, 20);
+      return;
+    }
+
     case "permission-postcancel": {
       // After a feedback rejection (which the client answers with "cancelled"
       // and aborts the run), the agent — still within the cancel grace — tries

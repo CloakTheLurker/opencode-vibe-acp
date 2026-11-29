@@ -46,6 +46,21 @@ const PERMISSION_ASK_DEADLINE_MS = 15 * 60 * 1000;
  * count is kept separately; the list keeps the most recent titles.
  */
 const TOOL_CALLS_LIMIT = 200;
+/**
+ * The permission RESOURCE is capped higher than the display title: the display
+ * is 240 chars (a UI bound), but the resource is the matching key, and two
+ * distinct long actions that share a 237-char prefix would otherwise be
+ * merged into one resource — so one "always" would pre-approve both. A 4000
+ * cap is far beyond any realistic Vibe tool title, yet still bounds an
+ * agent-controlled string, and keeps distinct actions distinct.
+ */
+const RESOURCE_TITLE_LIMIT = 4_000;
+/**
+ * The per-id tool-title map is bounded too: it is looked up only for in-flight
+ * permission asks (recent ids), so evicting the oldest keeps it small on a
+ * long auto-approve turn with many distinct tools.
+ */
+const TOOL_TITLES_LIMIT = 1_000;
 
 // Which grants last for this session only. Vibe sends `allow_always` (one
 // requirement pattern), `allow_session_exact`, and
@@ -101,10 +116,17 @@ export interface VibeRunResult {
 export interface PermissionAsk {
   /**
    * The action being approved (Vibe's tool title or its option labels),
-   * truncated. The bridge uses it as the permission resource, so "always"
-   * approvals are per-action, not blanket.
+   * truncated for display. The bridge uses it in the prompt message.
    */
   title: string;
+  /**
+   * The full action name, bounded at RESOURCE_TITLE_LIMIT, used as the
+   * permission RESOURCE. Kept separate from the display title because the
+   * resource is the matching key: two distinct long actions that share a
+   * 240-char display prefix must NOT be merged into one resource, or a single
+   * "always" would pre-approve both. Falls back to `title` if unset.
+   */
+  resourceTitle?: string;
   /** What the action is, and exactly what the approval covers. */
   message: string;
 }
@@ -228,6 +250,13 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
           title: known?.title ?? title,
           kind: update.kind ?? known?.kind,
         });
+        // Bounded: lookups happen for in-flight asks (recent ids), so evicting
+        // the oldest keeps the map small on a pathological 3600 s auto-approve
+        // turn with many distinct tools, without losing what the bridge needs.
+        if (toolTitles.size > TOOL_TITLES_LIMIT) {
+          const oldest = toolTitles.keys().next().value;
+          if (oldest !== undefined) toolTitles.delete(oldest);
+        }
       }
       stage = "tools";
       lastUpdateAt = Date.now();
@@ -271,16 +300,22 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
     if (!force && !stageChanged && now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
     if (stageChanged) lastStageEmit = stage;
     lastProgressAt = now;
-    options.onProgress({
-      stage,
-      status: statusLine(stage, toolCalls, now - lastUpdateAt),
-      text,
-      toolCalls: [...toolCalls],
-      usage,
-      thinking,
-      thoughts,
-      silentMs: now - lastUpdateAt,
-    });
+    try {
+      options.onProgress({
+        stage,
+        status: statusLine(stage, toolCalls, now - lastUpdateAt),
+        text,
+        toolCalls: [...toolCalls],
+        usage,
+        thinking,
+        thoughts,
+        silentMs: now - lastUpdateAt,
+      });
+    } catch {
+      // A throwing progress callback (host bridge, UI) must not kill the run,
+      // and the interval tick runs unguarded — a throw there would be an
+      // uncaught exception per second for the rest of the turn.
+    }
   };
 
   // Announce the turn before the agent handshake, which costs seconds on a
@@ -567,9 +602,18 @@ export async function decidePermission(
     return { outcome: "cancelled" };
   }
   // Agent-controlled text becomes a permission resource: cap it. (The bridge
-  // additionally strips glob metacharacters, so what the user approves is
-  // what the saved rule matches — never more.)
+  // additionally strips glob metacharacters and normalizes backslashes, so
+  // what the user approves is what the saved rule matches — never more.)
+  //
+  // The resource is the full action name (bounded at RESOURCE_TITLE_LIMIT),
+  // NOT the display title: the display is truncated at 240 for the UI, but
+  // two distinct long actions that share a 240-char prefix would otherwise be
+  // merged into one resource, so a single "always" would pre-approve both.
   const title = truncateForPrompt(rawTitle);
+  const resourceTitle =
+    rawTitle.length > RESOURCE_TITLE_LIMIT
+      ? `${rawTitle.slice(0, RESOURCE_TITLE_LIMIT - 3)}...`
+      : rawTitle;
   const scope = grant
     ? `Approve for the rest of this Vibe session? ("${sanitize(grant.name ?? grant.optionId)}")`
     : "Approve once?";
@@ -609,6 +653,7 @@ export async function decidePermission(
           // bridge strips wildcard characters from it. The heading goes in
           // the message.
           title,
+          resourceTitle,
           message: [
             "Vibe wants to act",
             ...labels.map(truncateForPrompt),
