@@ -1,18 +1,22 @@
 # opencode-vibe-acp
 
-An OpenCode plugin that delegates self-contained coding tasks to **Mistral Vibe's own agent** over the [Agent Client Protocol](https://agentclientprotocol.com/) (`vibe-acp`). One `vibe` tool. Vibe runs its own agent loop with its own tools in the given directory and returns its final message plus token counts.
+An OpenCode plugin for **Mistral Vibe's own agent** over the [Agent Client Protocol](https://agentclientprotocol.com/) (`vibe-acp`). It has two surfaces:
+
+- **A provider** — `vibe`, selectable in the model picker alongside your other providers. Pick a Vibe model and a reasoning-effort variant, and OpenCode drives the conversation through Vibe's own agent as if it were a normal model: one persistent `vibe-acp` session per OpenCode session, Vibe's native permission prompts bridged to OpenCode's own, and a fail-closed gate that refuses the first prompt if the account is not on a Vibe allowance.
+- **A `vibe` tool** — delegate one self-contained task to Vibe for a single turn and get its final message plus token counts back as the tool result.
 
 ```text
-opencode (vibe tool) ── warm ACP session ──▶ vibe-acp ──▶ Mistral models
+opencode ─┬─ provider (primary turns) ──▶ one vibe-acp per session ──▶ Mistral models
+          └─ vibe tool (one-shot) ──────▶ warm pooled vibe-acp ──────▶ Mistral models
 ```
 
 ## Why
 
 From 1 December 2026 Mistral counts usage made through "third-party coding tools or harnesses" against the small monthly **API** allowance instead of the **Vibe** allowance. Sessions served by Mistral's own agent — `vibe-acp` (ACP) and headless `vibe -p` — keep drawing from the Vibe allowance whichever client launches them (confirmed in writing by Mistral support, 2026-11-25).
 
-OpenCode cannot consume an ACP agent as a model backend, so this plugin does the next best thing: a delegation tool. The model calls still belong to Vibe, and this plugin reports them in the tool result's `metadata.usage` — deliberately **not** as the OpenCode session's own usage, so OpenCode never claims tokens it did not buy.
+Client identity is irrelevant to billing per Mistral's confirmation; what counts is that Vibe is the agent. The provider surface exists so OpenCode can use that agent as a normal model backend; the `vibe` tool is the one-shot form for a self-contained task. Both keep the model calls in Vibe, so they bill to the Vibe allowance.
 
-Client identity is irrelevant to billing per Mistral's confirmation; what counts is that Vibe is the agent. Keep a monthly balance cross-check anyway: run one sized turn after the metering reset and compare both balances. The `metadata.usage` this tool returns supplies the token counts that check needs.
+Keep a monthly balance cross-check anyway: run one sized turn after the metering reset and compare both balances. The provider's stream reports per-turn usage as OpenCode's own (that is the point of a provider); the `vibe` tool reports its tokens in `metadata.usage`, deliberately not as the session's own usage, so a tool call never inflates OpenCode's claimed spend.
 
 ## Requirements
 
@@ -67,7 +71,24 @@ or copy the folder into `.opencode/plugins/vibe-acp/`, which loads automatically
 
 Config changes to `opencode.jsonc` are picked up by the OpenCode server's plugin watcher; a restart is the reliable way to apply them.
 
-## Use
+## The `vibe` provider
+
+Selecting `vibe` as a provider makes Vibe's agent a normal model backend. OpenCode discovers the models from the running `vibe-acp` at startup (and re-discovers when the six-hour cache is stale), so the picker shows whatever the installed runtime actually offers — each model with a reasoning-effort variant for every thinking level it advertises. The variant you pick (or the model's strongest advertised level, when you pick none) is what each turn runs at; the approval policy is set the same way through the model's `mode` option.
+
+A few things the provider does that the tool does not:
+
+- **One session, kept alive.** Each OpenCode session gets its own `vibe-acp` session that survives across turns, so Vibe's agent keeps the conversation's context instead of re-reading it every time. On a plugin reload the cached model resolves to the new runtime by a per-activation generation, never to a disposed one.
+- **Vibe's asks become OpenCode's.** When Vibe wants to run something it gates, the request is mapped to OpenCode's own permission actions (`shell`, `edit`, `read`, `external_directory`, …) and asserted through OpenCode's policy, which may show OpenCode's normal approval prompt. Only a one-time grant is ever sent back to Vibe — never the permanent, session-scoped or path-scoped option, so a relayed "always" can't rewrite `~/.vibe/config.toml`. What cannot be mapped is refused, not silently allowed.
+- **Fail-closed before the first prompt.** Before a session's first turn, the provider reads the account over ACP and refuses it unless it is on a Vibe allowance with pay-as-you-go off — otherwise the turn would burn the API allowance. The escape hatch is `VIBE_ALLOWANCE_GATE=0`.
+- **Primary turns only.** Title generation, compaction and other utility requests are refused with an error naming the setting to point elsewhere: set `agents.title.model` and `agents.compaction.model` to a non-Vibe model. Vibe keeps its own title and compaction.
+
+Two honest caveats, documented because they bite:
+
+- **Picking a model or a thinking level writes to `~/.vibe/config.toml`.** ACP has no session-scoped model option in Vibe 3.1.x — `mode` is the only one — so changing the model or the effort writes Vibe's shared config and persists for other Vibe clients (the CLI, a different editor). The provider writes the value it needs for the turn, but it cannot avoid touching the file. If your Vibe config is load-bearing, expect the provider to have set the active model and thinking in it.
+- **Containment is process-group kill, not a Job Object.** The reference design isolates each child in a Windows Job Object. This plugin runs on POSIX and instead gives each child its own process group and a pid registry, so a kill reaches the direct process and its group and a crashed server's children are reaped at startup — but there is no tree guarantee the way a Job Object gives on Windows. For hard boundaries, use OS-level isolation (a container or a throwaway checkout).
+
+## The `vibe` tool
+
 
 ```jsonc
 {

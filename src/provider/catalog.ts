@@ -173,6 +173,16 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
 }
 
 /**
+ * The strongest level a model advertises, which is what OpenCode's `Default`
+ * variant resolves to. Vibe advertises its levels in ascending intensity — the
+ * runtime's order, not an alphabetical one — so the last is the strongest. A model
+ * that advertises none yields `undefined`, and no default is published.
+ */
+export function strongest(thinking: readonly string[]): string | undefined {
+  return thinking.length === 0 ? undefined : thinking[thinking.length - 1];
+}
+
+/**
  * Closes the discovery child and reports why its tree is not proven gone, or
  * `undefined` when it is. The client's own dispose already escalates to a
  * group kill and waits for the exit, so this is the confirmation: a process

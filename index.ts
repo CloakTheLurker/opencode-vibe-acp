@@ -1,7 +1,46 @@
-import { Plugin } from "@opencode/plugin";
+// The OpenCode V2 plugin entry (ARCHITECTURE §3.7, §3.8, §5).
+//
+// Authored against the public *Effect* plugin entry, because that is where the
+// interruptible permission assertion lives: `ctx.permission.assert` returns an
+// Effect, and the session runs it as a fiber it can interrupt on abort, fencing,
+// disposal and session deletion (ARCHITECTURE §4.1).
+//
+// What it registers: the provider and its discovered models and variants, the
+// `aisdk` language model, the `model.request` hook that marks the request kind and
+// the effective agent, the retry veto, `session.deleted`, and a dispose that
+// terminates everything this plugin started — plus the two existing tools, `vibe`
+// and `vibe_budget`, which keep their promise-based logic and are re-registered as
+// Effect `Tool.Info`.
+//
+// Authorization is OpenCode's own (ARCHITECTURE §4.1): every relayed ask goes
+// through `ctx.permission.assert` against the host's effective policy, which may
+// publish OpenCode's own approval prompt. The plugin neither suppresses that
+// prompt nor evaluates rules itself.
 
-/** The plugin's setup context (an alias so the deep Parameters<> reads once). */
-type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0];
+import { randomUUID } from "node:crypto";
+import { Model, Plugin, Provider } from "@opencode/plugin/effect";
+import { Effect, Stream } from "effect";
+
+import {
+  AGENT_HEADER,
+  CATALOG_TTL_MS,
+  CATALOG_VERSION,
+  DEFAULT_APPROVAL_MODE,
+  KIND_HEADER,
+  PACKAGE_NAME,
+  PLUGIN_ID,
+  PROVIDER_ID,
+  PROVIDER_NAME,
+  PROVIDER_PACKAGE,
+  ROUTE_HEADER,
+  STORAGE_CATALOG,
+} from "./src/provider/config.ts";
+import { Sessions, type DirectorySource, type SessionStore } from "./src/provider/sessions.ts";
+import { discover, strongest, type CatalogModel, type Discovery } from "./src/provider/catalog.ts";
+import { readLimits } from "./src/provider/limits.ts";
+import { locate } from "./src/provider/locate.ts";
+import { VibeLanguageModel } from "./src/provider/language-model.ts";
+import { register, retire } from "./src/provider/router.ts";
 
 import { VibeAgentPool, type VibeMode, type VibePermission } from "./src/pool.ts";
 import { budgetFacingText, readVibeBudget } from "./src/budget.ts";
@@ -17,6 +56,274 @@ import {
 const DEFAULT_MODE: VibeMode = "smart-approve";
 const DEFAULT_PERMISSION: VibePermission = "ask";
 const DEFAULT_TIMEOUT_SECONDS = 900;
+
+const PROVIDER = Provider.ID.make(PROVIDER_ID);
+
+interface CatalogCache {
+  readonly models: readonly CatalogModel[];
+  readonly fetched: number;
+  /** What the installed runtime accepts in a prompt; absent in an old cache. */
+  readonly image?: boolean;
+  /** The shape this plugin wrote; a cache from another shape is re-discovered. */
+  readonly v?: number;
+}
+
+/**
+ * Bumped whenever what a catalogue entry holds changes. A cache written by an
+ * older plugin carries no limits and no default effort, and serving it would keep
+ * publishing the old values for six hours.
+ */
+
+export default Plugin.define({
+  id: PLUGIN_ID,
+  effect: (ctx) =>
+    Effect.gen(function* () {
+      const options = ctx.options as Record<string, unknown>;
+      const binary = locate({ binary: stringOption(options.binary) });
+      const args = argsOption(options.args);
+      const env = process.env;
+
+      // The host's storage domain is Effect-based; the session registry is plain
+      // promises, so this is the one adapter between them.
+      const store: SessionStore = {
+        get: (key) => Effect.runPromise(ctx.storage.get(key)),
+        set: (key, value) => Effect.runPromise(ctx.storage.set(key, value as never)),
+        remove: (key) => Effect.runPromise(ctx.storage.remove(key)),
+      };
+      const directory: DirectorySource = (sessionID) =>
+        Effect.runPromise(
+          ctx.session
+            .get({ sessionID } as never)
+            .pipe(Effect.map((session) => sessionDirectory(session, sessionID))),
+        );
+      // This activation's identity. It is what the `model.request` hook writes, so
+      // a cached language model resolves this runtime and never a disposed one.
+      const generation = randomUUID();
+      const sessions = new Sessions({
+        launcher: { binary, ...(args ? { args } : {}), env },
+        store,
+        // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
+        // on stderr, which OpenCode's server log captures.
+        ...(env.VIBE_AGENT_DEBUG
+          ? { note: (event: string, data?: Record<string, unknown>) => console.error(`[vibe-agent] ${event} ${JSON.stringify(data ?? {})}`) }
+          : {}),
+        directory,
+        // The public Effect assertion: the session owns the fiber that runs it.
+        assert: (input) => ctx.permission.assert(input as never),
+      });
+      register(generation, sessions);
+      // Registered here, before anything else can fail: an activation that dies
+      // during the rest of setup must not leave its runtime in the router.
+      const discovery = new AbortController();
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          discovery.abort();
+          // Before the runtime goes: a request that arrives between these two lines
+          // must route nowhere rather than to a runtime that is being disposed.
+          retire(generation, sessions);
+          await sessions.dispose();
+        }),
+      );
+
+      const cached = yield* Effect.promise(() => readCache(ctx));
+      let catalog: CatalogModel[] = [...(cached?.models ?? [])];
+      // What this runtime accepts, as its own `initialize` reported it. A cache
+      // written before the flag existed is text-only until discovery runs again.
+      let image = cached?.image === true;
+      yield* ctx.provider.transform((editor) => {
+        editor.add({
+          info: {
+            ...Provider.Info.empty(PROVIDER),
+            name: PROVIDER_NAME,
+            activation: "auto",
+            package: PROVIDER_PACKAGE,
+          } as never,
+          models: catalog.map((model) => modelInfo(model, image)) as never,
+        });
+      });
+
+      yield* ctx.aisdk.hook(
+        "sdk",
+        (event) => {
+          if (event.package !== PACKAGE_NAME) return Effect.void;
+          event.sdk = { languageModel: (modelID: string) => new VibeLanguageModel(modelID) };
+          return Effect.void;
+        },
+        { providerID: PROVIDER_ID },
+      );
+
+      // The public handoff: the kind, the effective agent and this generation's id
+      // travel as provider-scoped headers. The session id is core's own (§3.3).
+      yield* ctx.session.hook("model.request", modelRequest(generation), { providerID: PROVIDER_ID });
+
+      // Vibe's own runtime owns retries; replaying a whole turn here could repeat
+      // an effect whose result never arrived (§3.5).
+      yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID });
+
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({ types: ["session.deleted"] })
+          .pipe(
+            Stream.runForEach((event) =>
+              Effect.promise(async () => {
+                const data = (event as { data?: { sessionID?: string } }).data;
+                if (!data?.sessionID) return;
+                await sessions.stop(data.sessionID, "session deleted");
+              }),
+            ),
+            Effect.catchCause(() => Effect.void),
+          ),
+      );
+
+      // A refresh that starts after teardown must not spawn a child, so the
+      // controller is aborted by the finalizer above (which also joins it).
+      const refresh = Effect.gen(function* () {
+        if (!binary) return;
+        const discovered: Discovery = yield* Effect.promise(() =>
+          discover({
+            command: binary,
+            ...(args ? { args: [...args] } : {}),
+            env,
+            limits: readLimits({ env }),
+            signal: discovery.signal,
+          }),
+        );
+        if (discovered.models.length === 0) return;
+        if (JSON.stringify([discovered.models, discovered.image]) === JSON.stringify([catalog, image])) return;
+        catalog = [...discovered.models];
+        image = discovered.image;
+        yield* ctx.storage.set(
+          STORAGE_CATALOG,
+          { models: discovered.models, image: discovered.image, fetched: Date.now(), v: CATALOG_VERSION } as never,
+        );
+        yield* ctx.provider.reload();
+      }).pipe(Effect.catchCause(() => Effect.void));
+      // Only a missing or stale cache is refreshed; a fresh one is served as is.
+      if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) yield* Effect.forkScoped(refresh);
+
+      // The two pre-existing tools, re-registered on the Effect entry. Their logic
+      // is unchanged (promise-based); only the registration and the effect bridge
+      // are new. The shared pool is torn down with the rest of the activation.
+      const command = stringOption(options.command) ?? stringOption(process.env.VIBE_ACP_BIN);
+      const pool = new VibeAgentPool({
+        command,
+        maxProcesses: typeof options.maxProcesses === "number" ? options.maxProcesses : undefined,
+        idleMs: typeof options.idleMs === "number" ? options.idleMs : undefined,
+      });
+      yield* ctx.tool.transform((editor) => {
+        editor.add(vibeTool(ctx, pool) as never);
+        editor.add(vibeBudgetTool(command) as never);
+      });
+      yield* Effect.addFinalizer(() => Effect.promise(() => pool.disposeAll()));
+    }).pipe(Effect.orDie),
+});
+
+// --------------------------------------------------------------------------- provider
+
+/**
+ * The `model.request` handoff (ARCHITECTURE §3.3): the request kind, so a title,
+ * compaction or generate request can be refused with a clear error, the effective
+ * agent, which the permission relay asserts with, and the live generation, which is
+ * what a cached language model routes by. Nothing else is carried and nothing is
+ * stored: the session id is core's own header.
+ */
+export function modelRequest(generation: string): (event: ModelRequestEvent) => Effect.Effect<void> {
+  return (event) =>
+    Effect.sync(() => {
+      event.headers[KIND_HEADER] = event.kind;
+      event.headers[AGENT_HEADER] = event.agent;
+      event.headers[ROUTE_HEADER] = generation;
+    });
+}
+
+/** The retry veto: a Vibe turn is never replayed by the host (ARCHITECTURE §3.5). */
+export function vetRetry(): (event: { decision: { retry: boolean; delay?: number } }) => Effect.Effect<void> {
+  return (event) =>
+    Effect.sync(() => {
+      event.decision = { retry: false };
+    });
+}
+
+/** The fields of the public `model.request` hook this plugin reads. */
+export interface ModelRequestEvent {
+  readonly sessionID: string;
+  readonly agent: string;
+  readonly kind: string;
+  readonly headers: Record<string, string>;
+}
+
+/**
+ * The session's own directory: the child's cwd and the resource base for every
+ * relayed path (ARCHITECTURE §3.1). Anything else — no location, or not a string — is
+ * a refusal, never a fallback to this process's cwd.
+ */
+export function sessionDirectory(session: unknown, sessionID: string): string {
+  const location = (session as { readonly location?: { readonly directory?: unknown } } | undefined)?.location;
+  const directory = location?.directory;
+  if (typeof directory !== "string" || directory.length === 0) {
+    throw new Error(`vibe-agent: the session ${sessionID} has no location directory, so the request is refused`);
+  }
+  return directory;
+}
+
+export function modelInfo(model: CatalogModel, image = false): Model.Info {
+  const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id));
+  const effort = strongest(model.thinking);
+  return {
+    ...defaults,
+    name: model.name,
+    // What a prompt may carry is never assumed, and never decided by one answer:
+    // the runtime must advertise that it takes image blocks *and* the catalogue must
+    // not say this model cannot, which `zai-glm-5-3` does while its runtime does
+    // accept them (ARCHITECTURE §3.2). A catalogue silent about the model leaves the
+    // runtime's answer standing, because inventing a restriction is as wrong as
+    // inventing support.
+    capabilities: {
+      ...defaults.capabilities,
+      tools: true,
+      input: image && model.vision !== false ? ["text", "image"] : ["text"],
+      output: ["text"],
+    },
+    // ACP publishes no window, so this is either the catalogue's
+    // `max_context_length` or OpenCode's own default when it establishes none.
+    // `usage_update.size` is Vibe's compaction budget, never used here (§3.6).
+    // Vibe publishes no output cap either: generation is its own, and the default
+    // stands rather than a zero that would read as "no output at all".
+    limit: { context: model.context ?? defaults.limit.context, output: defaults.limit.output },
+    variants: model.thinking.map((level) => ({
+      id: Model.VariantID.make(level),
+      settings: { thinking: level },
+    })),
+    // The model's own settings are what OpenCode's `Default` variant resolves to
+    // (it selects no variant), so the strongest advertised effort goes here: a
+    // model that advertises `off`/`low`/`high`/`max` defaults to `max`, and one
+    // that stops at `high` defaults to `high`. An explicit variant, an OMO agent's
+    // `variant` and the approval policy (§4.4) all override it, because they are
+    // merged over these settings.
+    settings: {
+      mode: DEFAULT_APPROVAL_MODE,
+      ...(effort === undefined ? {} : { thinking: effort }),
+    },
+  } as never;
+}
+
+async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
+  const value = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined;
+  if (!value || !Array.isArray(value.models) || value.v !== CATALOG_VERSION) return undefined;
+  return { models: value.models, fetched: typeof value.fetched === "number" ? value.fetched : 0, image: value.image === true };
+}
+
+function stringOption(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function argsOption(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const args = value.filter((entry): entry is string => typeof entry === "string");
+  return args.length > 0 ? args : undefined;
+}
+
+// ----------------------------------------------------------------------------- tools
 
 interface VibeToolInput {
   prompt: string;
@@ -79,171 +386,196 @@ Use this when the user asks how much Vibe budget is left, why a vibe run failed 
 exhausted", or whether they should hold work for the next reset. Read-only: one billing lookup, no
 tokens spent, no config changes. Vibe's own sign-in is used; nothing is written.`;
 
-export default Plugin.define({
-  id: "vibe",
-  async setup(ctx) {
-    const opts = ctx.options ?? {};
-    const pool = new VibeAgentPool({
-      command: typeof opts.command === "string" ? opts.command : process.env.VIBE_ACP_BIN,
-      maxProcesses: typeof opts.maxProcesses === "number" ? opts.maxProcesses : undefined,
-      idleMs: typeof opts.idleMs === "number" ? opts.idleMs : undefined,
-    });
+const VIBE_INPUT = {
+  type: "object" as const,
+  additionalProperties: false,
+  properties: {
+    prompt: {
+      type: "string" as const,
+      description:
+        "The task to hand to Vibe. Be self-contained: Vibe starts with no view of this " +
+        "conversation, so state the goal, the files or directories involved, and what " +
+        "counts as done.",
+    },
+    cwd: {
+      type: "string" as const,
+      description: "Working directory for the Vibe session. Defaults to the current session's directory.",
+    },
+    mode: {
+      type: "string" as const,
+      enum: [...VIBE_MODES],
+      description:
+        `Vibe approval policy for the run: ask, accept-edits, smart-approve (default) or ` +
+        `auto-approve. Determines which actions generate permission requests at all.`,
+    },
+    permission: {
+      type: "string" as const,
+      enum: [...VIBE_PERMISSIONS],
+      description:
+        `How Vibe's permission requests are answered: ask (default, shown in the normal ` +
+        `permission UI), approve (no prompt) or deny (refuse every request — does not make ` +
+        `the session read-only).`,
+    },
+    timeoutSeconds: {
+      type: "number" as const,
+      minimum: 5,
+      maximum: 3600,
+      description: `Turn budget in seconds (5-3600, default ${DEFAULT_TIMEOUT_SECONDS}).`,
+    },
+  },
+  required: ["prompt"],
+};
 
-    await ctx.tool.transform((editor) => {
-      editor.add({
-        name: "vibe",
-        description: TOOL_DESCRIPTION,
-        input: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            prompt: {
-              type: "string",
-              description:
-                "The task to hand to Vibe. Be self-contained: Vibe starts with no view of this " +
-                "conversation, so state the goal, the files or directories involved, and what " +
-                "counts as done.",
-            },
-            cwd: {
-              type: "string",
-              description:
-                "Working directory for the Vibe session. Defaults to the current session's directory.",
-            },
-            mode: {
-              type: "string",
-              enum: [...VIBE_MODES],
-              description:
-                `Vibe approval policy for the run: ask, accept-edits, smart-approve (default) or ` +
-                `auto-approve. Determines which actions generate permission requests at all.`,
-            },
-            permission: {
-              type: "string",
-              enum: [...VIBE_PERMISSIONS],
-              description:
-                `How Vibe's permission requests are answered: ask (default, shown in the normal ` +
-                `permission UI), approve (no prompt) or deny (refuse every request — does not make ` +
-                `the session read-only).`,
-            },
-            timeoutSeconds: {
-              type: "number",
-              minimum: 5,
-              maximum: 3600,
-              description: `Turn budget in seconds (5-3600, default ${DEFAULT_TIMEOUT_SECONDS}).`,
-            },
-          },
-          required: ["prompt"],
-        },
-        options: { codemode: true },
-        async execute(rawInput, context) {
-          const input = rawInput as VibeToolInput;
-          if (typeof input?.prompt !== "string" || !input.prompt.trim()) {
-            throw new VibeAcpError("vibe: prompt is required and must be a non-empty string.");
-          }
-          const permission = (input.permission as VibePermission | undefined) ?? DEFAULT_PERMISSION;
-          if (permission === "ask" && context.automation) {
-            // Nobody is present in an automation: an "ask" prompt can never be
-            // answered, and the run would hang until its timeout. Fail fast
-            // with the reason instead, before any other work.
-            throw new Error(
-              'vibe: permission "ask" cannot be used in an automation (no one to answer). ' +
-                'Use "approve" or "deny" instead.',
-            );
-          }
-          const sessionCwd = await resolveSessionCwd(ctx, context.sessionID, input.cwd);
-          const mode = (input.mode as VibeMode | undefined) ?? DEFAULT_MODE;
-          const timeoutSeconds = clampTimeoutSeconds(input.timeoutSeconds);
+type ToolContext = {
+  readonly sessionID: string;
+  readonly agent: string;
+  readonly messageID: string;
+  readonly id: string;
+  readonly progress: (update: Record<string, unknown>) => Effect.Effect<void>;
+  readonly cancel?: Effect.Effect<void>;
+  readonly codemode?: boolean;
+  readonly automation?: { readonly id: string };
+};
 
-          const result = await runVibeTask({
+/** The promise-shaped ctx the promise-based tool helpers take, adapted from the Effect entry. */
+interface ToolHost {
+  readonly location: { readonly directory: string };
+  readonly session: { readonly get: (input: { sessionID: string }) => Promise<unknown> };
+  readonly permission: { readonly assert: (input: Record<string, unknown>) => Promise<void> };
+}
+
+/**
+ * The two pre-existing tools are promise-based, but this Effect entry's
+ * `ctx.session.get` and `ctx.permission.assert` return Effects. This adapter is
+ * the one bridge between them; the helpers (and their tests) stay promise-shaped.
+ */
+function toolHost(ctx: Plugin.Context): ToolHost {
+  return {
+    location: { directory: ctx.location.directory },
+    session: { get: (input) => Effect.runPromise(ctx.session.get(input as never)) },
+    permission: { assert: (input) => Effect.runPromise(ctx.permission.assert(input as never)) },
+  };
+}
+
+/** Builds the `vibe` tool on the Effect entry. */
+function vibeTool(ctx: Plugin.Context, pool: VibeAgentPool) {
+  const host = toolHost(ctx);
+  return {
+    name: "vibe",
+    description: TOOL_DESCRIPTION,
+    input: VIBE_INPUT,
+    options: { codemode: true },
+    execute: (rawInput: unknown, context: ToolContext) =>
+      Effect.gen(function* () {
+        // The Effect tool context has no AbortSignal; the controller is aborted
+        // from a finalizer, so an interrupted call cancels the run the same way a
+        // user stop did before.
+        const abort = new AbortController();
+        yield* Effect.addFinalizer(() => Effect.sync(() => abort.abort()));
+        const input = rawInput as VibeToolInput;
+        if (typeof input?.prompt !== "string" || !input.prompt.trim()) {
+          throw new VibeAcpError("vibe: prompt is required and must be a non-empty string.");
+        }
+        const permission = (input.permission as VibePermission | undefined) ?? DEFAULT_PERMISSION;
+        if (permission === "ask" && context.automation) {
+          // Nobody is present in an automation: an "ask" prompt can never be
+          // answered, and the run would hang until its timeout. Fail fast with the
+          // reason instead, before any other work.
+          throw new Error(
+            'vibe: permission "ask" cannot be used in an automation (no one to answer). ' +
+              'Use "approve" or "deny" instead.',
+          );
+        }
+        const sessionCwd = yield* Effect.promise(() => resolveSessionCwd(host, context.sessionID, input.cwd));
+        const mode = (input.mode as VibeMode | undefined) ?? DEFAULT_MODE;
+        const timeoutSeconds = clampTimeoutSeconds(input.timeoutSeconds);
+
+        const result = yield* Effect.promise(() =>
+          runVibeTask({
             pool,
             cwd: sessionCwd,
             prompt: input.prompt,
             mode,
             permission,
             timeoutSeconds,
-            signal: context.signal,
+            signal: abort.signal,
             ask:
               permission === "ask"
                 ? ({ title, resourceTitle, message }) =>
-                    askViaPermission(ctx, context, title, resourceTitle, message)
+                    askViaPermission(host, context, title, resourceTitle, message)
                 : undefined,
             onProgress: (progress) => {
-              // Coalesced upstream: stage changes plus ~1/s. The call may
-              // already be interrupted by the time this lands; a late
-              // rejection must not surface as an unhandled rejection.
-              context.progress({ status: progress.status }).catch(() => undefined);
+              // Coalesced upstream: stage changes plus ~1/s. This callback runs in
+              // the promise-based runVibeTask, outside the Effect fiber's scope, so
+              // it cannot fork into the scope — it fires the update detached and
+              // swallows a late failure (the call already interrupted), which would
+              // otherwise surface as an unhandled error.
+              Effect.runFork(
+                context.progress({ status: progress.status }).pipe(Effect.catchCause(() => Effect.void)),
+              );
             },
-          });
+          }),
+        );
 
-          return {
-            content: [{ type: "text", text: modelFacingText(result) }],
-            metadata: {
-              complete: true,
-              cwd: result.cwd,
-              sessionId: result.sessionId,
-              stopReason: result.stopReason,
-              cancelled: result.cancelled,
-              toolCount: result.toolCount,
-              toolCalls: result.toolCalls,
-              filesTouched: result.filesTouched,
-              mode: result.mode,
-              usage: result.usage,
-              durationMs: result.durationMs,
-              truncated: result.truncated,
-              agent: result.agent,
-            },
-          };
-        },
-      });
+        return {
+          content: [{ type: "text" as const, text: modelFacingText(result) }],
+          metadata: {
+            complete: true,
+            cwd: result.cwd,
+            sessionId: result.sessionId,
+            stopReason: result.stopReason,
+            cancelled: result.cancelled,
+            toolCount: result.toolCount,
+            toolCalls: result.toolCalls,
+            filesTouched: result.filesTouched,
+            mode: result.mode,
+            usage: result.usage,
+            durationMs: result.durationMs,
+            truncated: result.truncated,
+            agent: result.agent,
+          },
+        };
+      }),
+  };
+}
 
-      editor.add({
-        name: "vibe_budget",
-        description: BUDGET_TOOL_DESCRIPTION,
-        input: {
-          type: "object",
-          additionalProperties: false,
-          properties: {},
-        },
-        options: { codemode: true },
-        async execute() {
-          const budget = await readVibeBudget(
-            typeof opts.command === "string" ? opts.command : process.env.VIBE_ACP_BIN,
-          );
-          return {
-            content: [{ type: "text", text: budgetFacingText(budget) }],
-            metadata: { complete: true, budget },
-          };
-        },
-      });
-    });
-
-    // Teardown on unload: kill the warm processes (group kill, so their
-    // children go too) and drop this server's registry rows. Return the
-    // promise so a server that awaits cleanups can complete the
-    // SIGTERM→SIGKILL ladder deterministically.
-    return () => pool.disposeAll();
-  },
-});
+/** Builds the read-only `vibe_budget` tool on the Effect entry. */
+function vibeBudgetTool(command: string | undefined) {
+  return {
+    name: "vibe_budget",
+    description: BUDGET_TOOL_DESCRIPTION,
+    input: { type: "object" as const, additionalProperties: false, properties: {} },
+    options: { codemode: true },
+    execute: () =>
+      Effect.gen(function* () {
+        const budget = yield* Effect.promise(() => readVibeBudget(command));
+        return {
+          content: [{ type: "text" as const, text: budgetFacingText(budget) }],
+          metadata: { complete: true, budget },
+        };
+      }),
+  };
+}
 
 /**
  * Bridge one Vibe permission request to OpenCode's permission UI.
  *
- * The mapped action is custom (`vibe`) with a resource built from Vibe's
- * action title, because Vibe's permission model does not line up with
- * OpenCode's `bash`/`edit` rules. The title is agent-controlled and is made
- * LITERAL (wildcard characters stripped, backslashes normalized — the same
- * way OpenCode's matcher reads it) before it becomes the resource: OpenCode's
- * saved allow-rules are pattern-matched, and Vibe's own labels legitimately
- * carry wildcards ("npm test *"). Without this, an attacker-influenced title
- * could save a grant wider than what the user approved. Unmatched rules
- * resolve to `ask`, so the prompt UI still works. "Always" saves that
- * (literal) pattern as a durable project rule on the OpenCode side; the Vibe
- * grant the bridge selects is the session-scoped one, never the permanent
- * variant that rewrites `~/.vibe/config.toml`.
+ * The mapped action is custom (`vibe`) with a resource built from Vibe's action
+ * title, because Vibe's permission model does not line up with OpenCode's
+ * `bash`/`edit` rules. The title is agent-controlled and is made LITERAL
+ * (wildcard characters stripped, backslashes normalized — the same way OpenCode's
+ * matcher reads it) before it becomes the resource: OpenCode's saved allow-rules
+ * are pattern-matched, and Vibe's own labels legitimately carry wildcards ("npm
+ * test *"). Without this, an attacker-influenced title could save a grant wider
+ * than what the user approved. Unmatched rules resolve to `ask`, so the prompt UI
+ * still works. "Always" saves that (literal) pattern as a durable project rule on
+ * the OpenCode side; the Vibe grant the bridge selects is the session-scoped one,
+ * never the permanent variant that rewrites `~/.vibe/config.toml`.
  *
- * A rejection *with feedback* (a deny rule, or the user typing a reason)
- * rejects `assert` with a `Tool.Error`; that is rethrown so the run ends and
- * the model reads the reason. A plain rejection returns false, which cancels
- * this request and lets Vibe take a different approach.
+ * A rejection *with feedback* (a deny rule, or the user typing a reason) rejects
+ * `assert` with a `Tool.Error`; that is rethrown so the run ends and the model
+ * reads the reason. A plain rejection returns false, which cancels this request
+ * and lets Vibe take a different approach.
  */
 export function vibeResource(title: string): string {
   // Literalize: OpenCode's matcher (Wildcard.match) normalizes backslashes to
@@ -256,8 +588,8 @@ export function vibeResource(title: string): string {
   // must not be able to save a grant wider than what was approved.
   const literal = title.replaceAll("\\", "/").replace(/[*?]/g, "").trim();
   // A title of pure wildcards (or backslashes) would leave an empty literal;
-  // falling back to the raw title would save a match-everything rule, so use
-  // a placeholder that matches nothing — such an action is always asked
+  // falling back to the raw title would save a match-everything rule, so use a
+  // placeholder that matches nothing — such an action is always asked
   // about, never pre-approved.
   return `vibe: ${literal || "(unnamed action)"}`;
 }
@@ -265,7 +597,7 @@ export function vibeResource(title: string): string {
 // Exported for the test suite (a fake ctx exercises the assert contract and
 // the Tool.Error rethrow without a live server).
 export async function askViaPermission(
-  ctx: PluginContext,
+  ctx: { permission: { assert: (input: Record<string, unknown>) => Promise<void> } },
   context: { sessionID: string; agent: string; messageID: string; id: string },
   title: string,
   resourceTitle: string | undefined,
@@ -302,12 +634,15 @@ export async function askViaPermission(
 // strip, relative resolution, the session-lookup fallback — is otherwise
 // only reachable through a live server).
 export async function resolveSessionCwd(
-  ctx: PluginContext,
+  ctx: {
+    location: { directory: string };
+    session: { get: (input: { sessionID: string }) => Promise<unknown> };
+  },
   sessionID: string,
   requested: string | undefined,
 ): Promise<string> {
   const raw = requested?.trim();
-  if (!raw) return sessionDirectory(ctx, sessionID);
+  if (!raw) return toolSessionDirectory(ctx, sessionID);
   // Built-in tools accept a leading @; a custom tool must strip it itself.
   const cleaned = raw.startsWith("@") ? raw.slice(1) : raw;
   if (/^[A-Za-z]:[\\/]/.test(cleaned)) {
@@ -320,14 +655,17 @@ export async function resolveSessionCwd(
   // A path that is not absolute resolves against the session directory, the
   // way the user would expect from the tool call.
   if (!cleaned.startsWith("/")) {
-    const fallback = await sessionDirectory(ctx, sessionID);
+    const fallback = await toolSessionDirectory(ctx, sessionID);
     return `${fallback}/${cleaned}`;
   }
   return cleaned;
 }
 
-async function sessionDirectory(
-  ctx: PluginContext,
+async function toolSessionDirectory(
+  ctx: {
+    location: { directory: string };
+    session: { get: (input: { sessionID: string }) => Promise<unknown> };
+  },
   sessionID: string,
 ): Promise<string> {
   try {
