@@ -98,11 +98,14 @@ function optionValueName(options: readonly AcpConfigOption[], id: string, value:
  */
 export async function discover(input: DiscoverInput): Promise<Discovery> {
   const cwd = mkdtempSync(join(tmpdir(), "vibe-discover-"));
+  // Detached like the provider's turn child: its own process group, so the
+  // teardown kill reaches whatever the discovery child spawned, not just the root.
   const client = new AcpClient({
     command: input.command,
     args: input.args,
     cwd,
     env: input.env,
+    detached: true,
   });
 
   const onAbort = () => {

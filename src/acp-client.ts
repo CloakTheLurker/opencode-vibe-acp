@@ -213,9 +213,16 @@ export class AcpClient {
       detached: options.detached ?? false,
     };
 
+    // Vibe's credential stack prefers an ambient MISTRAL_API_KEY over the stored
+    // Vibe sign-in, which would move a turn onto the API allowance. The scrub is
+    // by name only — what the child then selects is the gate's to judge, never a
+    // guarantee. The value is never copied anywhere.
+    const baseEnv = this.options.env ?? process.env;
+    const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
+    delete childEnv.MISTRAL_API_KEY;
     this.child = spawn(this.options.command, this.options.args, {
       cwd: this.options.cwd,
-      env: this.options.env ?? process.env,
+      env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
       detached: this.options.detached && process.platform !== "win32",
       windowsHide: true,

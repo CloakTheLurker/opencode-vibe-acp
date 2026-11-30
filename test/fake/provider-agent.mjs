@@ -239,14 +239,16 @@ async function runSteps(steps, sessionId, promptId) {
   for (const step of steps) {
     if (cancelled && script.onCancel !== "hang") return "cancelled";
     if (step.spawnDescendant !== undefined) {
-      // A grandchild in the same process group as this one: the runtime's own
-      // tree, which a crash of this process must not leave running. Node -e writes
-      // its own pid to the file the test polls, then idles.
+      // A grandchild in the same process group as the fake itself: the runtime's
+      // own tree, which a crash of this process must not leave running. It is
+      // deliberately NOT detached, so it joins the fake's group and the provider's
+      // group kill can reach it. Node -e writes its own pid to the file the test
+      // polls, then idles.
       const pidFile = step.spawnDescendant;
       const child = spawn(
         process.execPath,
         ["-e", `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));setInterval(()=>{},1000)`],
-        { detached: true, stdio: "ignore" },
+        { stdio: "ignore" },
       );
       child.unref();
       // Wait for the pid the grandchild writes instead of for a guess at how long

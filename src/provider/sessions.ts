@@ -535,7 +535,21 @@ export class Sessions {
     }
     entry.seen = inflight;
     entry.unverified = undefined;
-    await this.persist(entry, inflight, unverified.messages + 1);
+    const stored = await this.persist(entry, inflight, unverified.messages + 1);
+    if (stored !== undefined) {
+      // The recovery could not be recorded, so this session is still unproven: the
+      // turn must not run on it, and this process keeps reading it as unsettled
+      // instead of continuing on a count storage never took. The marker is kept:
+      // it is the very evidence the next request will be reconciled against.
+      entry.seen = undefined;
+      entry.unverified = unverified;
+      entry.messages = unverified.messages;
+      throw new Refused(
+        `vibe: this request was not sent: the saved Vibe session was recovered but that recovery could not be ` +
+          `recorded (${stored.message.replace(/^vibe: /, "")}), so what the session holds is still unproven. ` +
+          "Send the message again once storage is available.",
+      );
+    }
   }
 
   /** Records the messages this turn is about to send, before it sends them (§3.1). */
@@ -737,11 +751,15 @@ export class Sessions {
       );
     }
     if (this.disposed || this.closed.has(entry.sessionID)) throw new Refused("vibe: the session is closed");
+    // Detached, so the child is its own process-group leader and the group kill
+    // ends its whole tree, not just the root. On Windows it is not detached: the
+    // Job Object (or the single process, where that is all we have) is the unit.
     const client = new AcpClient({
       command: launcher.binary,
       args: [...(launcher.args ?? [])],
       cwd: entry.cwd,
       env: launcher.env,
+      detached: true,
       onSessionUpdate: (sessionId, update) => this.update(entry, sessionId, update as unknown as Record<string, unknown>),
       onPermissionRequest: (request) => this.permission(entry, request),
       onExit: () => this.exited(entry, client),
@@ -1168,20 +1186,20 @@ export class Sessions {
     const entry = this.entryOf(live);
     const client = entry?.child;
     if (!entry || !client) return;
-    if (entry.vibeSessionId !== undefined) client.cancel(entry.vibeSessionId);
+    if (entry.vibeSessionId !== undefined) await client.cancel(entry.vibeSessionId);
     // A fence during setup has no prompt to settle: the child is retired rather
     // than waited on, so the session queue cannot stick on a handshake.
     const settled =
       live.pending === undefined ? false : await settles(live.pending, this.options.cancelSettleMs ?? CANCEL_SETTLE_MS);
-    // POSIX: unlike the reference's Job Object, we cannot enumerate the child's tree,
-    // so a fence keeps the child only when its prompt settled — the reply to our own
-    // cancel is the strongest health signal we have. An unsettled prompt retires the
-    // tree; the next turn respawns and `session/load`s it (§3.5).
+    // Unlike the reference's Job Object, we cannot enumerate the child's tree on
+    // POSIX, so we cannot prove a settled prompt left nothing running beside
+    // vibe-acp: a fence therefore always retires the tree, and the next turn
+    // respawns and `session/load`s it (§3.5). A settled prompt is noted, because
+    // it is the health signal that the agent answered our own cancel.
     this.note("turn.settled", { sessionID: live.sessionID, settled });
-    if (settled) return;
     this.note("session.retired", {
       sessionID: entry.sessionID,
-      reason: live.pending === undefined ? "setup" : "unsettled",
+      reason: live.pending === undefined ? "setup" : settled ? "no tree proof" : "unsettled",
     });
     await this.retire(entry, "immediate");
     live.abandon();
