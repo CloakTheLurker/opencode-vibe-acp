@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
 import {
   AGENT_METHODS,
+  EXTENSION_METHODS,
   type AcpInitializeResult,
   type AcpPermissionOutcome,
   type AcpPermissionRequest,
@@ -312,6 +313,20 @@ export class AcpClient {
       { cwd, mcpServers: [] },
       options,
     );
+  }
+
+  /**
+   * Vibe's whoami extension reads (`_identity/read` / `_account/read`),
+   * session-scoped. The account answer is the input of the allowance gate:
+   * `status`, `plan.kind`/`plan.title`, `apiKey.scope`, `budget.paygEnabled`
+   * (camelCase on the wire — Vibe dumps its models with `by_alias=True`).
+   */
+  async readIdentity(sessionId: string, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(EXTENSION_METHODS.readIdentity, { sessionId }, options);
+  }
+
+  async readAccount(sessionId: string, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(EXTENSION_METHODS.readAccount, { sessionId }, options);
   }
 
   async setConfigOption(

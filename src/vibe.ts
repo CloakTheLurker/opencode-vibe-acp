@@ -11,7 +11,11 @@ import {
   type AcpPermissionRequest,
   type AcpSessionUpdate,
   type AcpUsage,
+  VibeAcpError,
 } from "./protocol.ts";
+
+export { VibeAcpError };
+import { decideAllowance, requireIdentity, AllowanceRefused, type AccountAnswer, type IdentityAnswer } from "./provider/gate.ts";
 import type { VibeAgentPool, VibeMode, VibePermission } from "./pool.ts";
 
 /** How this client answers Vibe's tool-permission requests. */
@@ -141,6 +145,13 @@ export interface VibeRunOptions {
   mode?: VibeMode;
   /** How ACP permission requests are answered. Default: ask. */
   permission?: VibePermission;
+  /**
+   * Run the fail-closed allowance gate (identity + account read) before the
+   * prompt. Default: on, unless `VIBE_ALLOWANCE_GATE` is set to `0` (the
+   * escape hatch for tests, automations, or an agent build without the
+   * whoami extension). See src/provider/gate.ts for what it checks.
+   */
+  gate?: boolean;
   /** Turn budget in seconds. */
   timeoutSeconds?: number;
   /** "No update for N" deadline for the prompt. 120s by default; tests lower it. */
@@ -149,14 +160,6 @@ export interface VibeRunOptions {
   /** Permission prompt. Required when `permission` is "ask". */
   ask?: (ask: PermissionAsk) => Promise<boolean>;
   onProgress?: (progress: VibeProgress) => void;
-}
-
-/** Failure with a message written for the model and the user, not a stack trace. */
-export class VibeAcpError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "VibeAcpError";
-  }
 }
 
 /**
@@ -376,6 +379,27 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
         }
       },
     });
+
+    if (options.gate ?? (process.env.VIBE_ALLOWANCE_GATE ?? "1") !== "0") {
+      // Fail closed BEFORE the prompt (and before the mode write): the task
+      // must never spend tokens unless this session is provably on the Vibe
+      // allowance — the account answer of the very child that would spend
+      // them, for the model that child has selected. A read failure is a
+      // refusal, not a fallback: absence of evidence that pay-as-you-go is
+      // off is evidence to stop.
+      try {
+        requireIdentity(
+          (await client.readIdentity(sessionId, { signal: abortController.signal })) as IdentityAnswer,
+        );
+        decideAllowance((await client.readAccount(sessionId, { signal: abortController.signal })) as AccountAnswer);
+      } catch (error) {
+        if (error instanceof AllowanceRefused) throw error;
+        throw new AllowanceRefused(
+          `vibe: the credential check failed, so the task is refused before any inference ` +
+            `(${(error as Error).message?.split("\n")[0] ?? String(error)})`,
+        );
+      }
+    }
 
     if (options.mode) {
       modeApplied = await applyMode(client, session.sessionId, options.mode, {

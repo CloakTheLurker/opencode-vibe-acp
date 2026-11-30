@@ -23,6 +23,17 @@ export const AGENT_METHODS = {
   closeSession: "session/close",
 } as const;
 
+/**
+ * Vibe's whoami extension methods. The leading underscore is ACP's
+ * extension prefix; Vibe's router strips it before matching the bare name
+ * (`vibe/acp/agent.py` `_whoami_extension`), so the wire name is written
+ * out in full here.
+ */
+export const EXTENSION_METHODS = {
+  readIdentity: "_identity/read",
+  readAccount: "_account/read",
+} as const;
+
 export const CLIENT_METHODS = {
   requestPermission: "session/request_permission",
   sessionUpdate: "session/update",
@@ -168,11 +179,34 @@ export function supportsSessionClose(init: AcpInitializeResult): boolean {
   return typeof close === "object" && close !== null;
 }
 
+/**
+ * Whether the agent accepts image blocks in prompts
+ * (`agentCapabilities.promptCapabilities.image`). Absent is "no", not
+ * "unknown": a runtime that says nothing takes text only.
+ */
+export function supportsImageInput(init: AcpInitializeResult): boolean {
+  const caps = init.agentCapabilities?.promptCapabilities;
+  if (!caps || typeof caps !== "object") return false;
+  return (caps as Record<string, unknown>).image === true;
+}
+
 /** Split a semver into a `[major, minor, patch]` triple, or null. */
 export function parseSemver(version: string): [number, number, number] | null {
   const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
   if (!match) return null;
   return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * A failure with a message written for the model and the user, not a stack
+ * trace. Lives here (not in vibe.ts) so leaf modules like the allowance
+ * gate can throw it without importing the turn orchestrator.
+ */
+export class VibeAcpError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VibeAcpError";
+  }
 }
 
 /**

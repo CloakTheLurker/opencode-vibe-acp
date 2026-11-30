@@ -621,6 +621,13 @@ function handleMessage(message) {
   }
 
   if (method === "session/prompt") {
+    // Wire marker: the gate tests assert this never appears on a refusal.
+    try {
+      const session = sessions.get(params?.sessionId);
+      if (session?.cwd) writeFileSync(`${session.cwd}/.fake-prompted`, "");
+    } catch {
+      // marker is best effort
+    }
     return startTurn(id, params?.sessionId, (params?.prompt ?? []).map((part) => part?.text ?? "").join(""));
   }
 
@@ -648,6 +655,37 @@ function handleMessage(message) {
   if (method === "session/close") {
     sessions.delete(params?.sessionId);
     return result(id, {});
+  }
+
+  // Vibe's whoami extension reads (the allowance gate's inputs). The test
+  // suite configures them per run through env: FAKE_IDENTITY / FAKE_ACCOUNT
+  // are JSON answers; "none" makes the method unknown (an agent without the
+  // extension); FAKE_ACCOUNT_FAIL=1 answers a JSON-RPC error instead.
+  // Unset answers a signed-in default: the tool's premise is a Vibe
+  // subscription account, so the 60 tool tests keep their behavior.
+  if (method === "_identity/read") {
+    if (process.env.FAKE_IDENTITY === "none") return error(id, -32601, `method not found: ${method}`);
+    return result(
+      id,
+      process.env.FAKE_IDENTITY
+        ? JSON.parse(process.env.FAKE_IDENTITY)
+        : { id: "fake-user", email: "fake@example.com" },
+    );
+  }
+  if (method === "_account/read") {
+    if (process.env.FAKE_ACCOUNT_FAIL === "1") return error(id, -32000, "billing read failed");
+    if (process.env.FAKE_ACCOUNT === "none") return error(id, -32601, `method not found: ${method}`);
+    return result(
+      id,
+      process.env.FAKE_ACCOUNT
+        ? JSON.parse(process.env.FAKE_ACCOUNT)
+        : {
+            status: "ready",
+            plan: { kind: "chat", name: "EDU", title: "EDU" },
+            apiKey: null,
+            budget: { usagePercentage: 10.0, resetAt: "2026-12-01T00:00:00Z", paygEnabled: false },
+          },
+    );
   }
 
   // A response to our own request_permission.
