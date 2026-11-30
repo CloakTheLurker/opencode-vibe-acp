@@ -111,6 +111,8 @@ export interface AcpToolCallRef {
   title?: string;
   kind?: string;
   status?: string;
+  /** Wire name `_meta`; Vibe may name the tool here (`tool_name`). */
+  _meta?: Record<string, unknown> | null;
 }
 
 export interface AcpPermissionRequest {

@@ -508,6 +508,29 @@ export class AcpClient {
   }
 
   /**
+   * Kill the child's whole process group now, without the stdin grace. Used when a
+   * cancel leaves the child unsettled, or a foreign member in its group.
+   */
+  terminate(): void {
+    killGroup(this.child.pid, "SIGKILL");
+  }
+
+  /**
+   * Close the connection and the child's whole tree, and report whether it was
+   * confirmed gone. The confirmation is the positive teardown the provider's
+   * retirement requires: a process that did not report its exit is not proven gone,
+   * and the caller keeps that outcome rather than assuming the tree is empty.
+   */
+  async close(): Promise<{ confirmed: boolean; note?: string }> {
+    await this.dispose();
+    if (this.isExited) return { confirmed: true };
+    return {
+      confirmed: false,
+      note: "the process did not report its exit within the teardown budget",
+    };
+  }
+
+  /**
    * Close the agent process, escalating to a group SIGTERM and then SIGKILL.
    * Idempotent; resolves once the process is gone.
    */

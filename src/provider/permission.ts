@@ -1,0 +1,231 @@
+// The permission relay (ARCHITECTURE §4.1, §4.2).
+//
+// Vibe decides which operations need approval; this module decides what one ask
+// *means* for OpenCode, and nothing else:
+//
+//   1. the request is correlated with its tool call by ACP session and
+//      `toolCallId` — Vibe sends the id and nothing else (`vibe/acp/agent.py`) —
+//      so the name and the invocation values come from the announcement
+//      (`_meta.tool_name` and `rawInput`);
+//   2. that name picks OpenCode's native action where a verified mapping exists,
+//      and the invocation value is the resource;
+//   3. an `outside_directory` scope on the grant options adds `external_directory`
+//      first, for a native action and for a relayed tool alike;
+//   4. anything else is the generic `vibe` action, and a known action whose
+//      resource is missing is refused rather than downgraded.
+//
+// The assertion runs through the public Effect entry as a session-owned fiber, so
+// a fence or an abort interrupts the pending approval and the host's finalizer
+// removes it from the UI. Nothing here supplies `save`, selects a permanent or
+// path-scope option, or answers `allow_always`.
+//
+// Ported from the MIT-licensed opencode-vibe-agent, adapted to this plugin's ACP
+// types.
+
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { Cause, Effect, Exit, Fiber } from "effect";
+import type { AcpPermissionOption, AcpPermissionRequest } from "../protocol.ts";
+
+/** The tool calls announced in the stream, by ACP call id. */
+export interface AnnouncedCall {
+  id: string;
+  tool: string;
+  rawInput: unknown;
+  /** Set once an ask consumed the announcement; a second ask cannot map again. */
+  consumed?: boolean;
+}
+
+/** The requester fields of an OpenCode permission assertion. */
+export interface AssertRequest {
+  sessionID: string;
+  agent?: string;
+  action: string;
+  resources: ReadonlyArray<string>;
+  metadata?: Record<string, unknown>;
+}
+
+/** One permission check, before the requester is added. */
+export interface Check {
+  action: string;
+  resources: ReadonlyArray<string>;
+}
+
+/** The public Effect assertion (`ctx.permission.assert`). */
+export type Assert = (input: AssertRequest) => Effect.Effect<void, unknown>;
+
+export interface MapInput {
+  request: AcpPermissionRequest;
+  acpSessionId: string;
+  calls: ReadonlyMap<string, AnnouncedCall>;
+  /** The session directory: the resource base for a relative path. */
+  location: string;
+}
+
+export type Mapping =
+  | { kind: "assert"; tool: string; checks: ReadonlyArray<Check> }
+  | { kind: "refuse"; reason: string };
+
+/**
+ * The tool → (OpenCode action, invocation field) table of §4.2. The names are the
+ * ones Vibe announces in `_meta.tool_name`; the field names are the camelCase ones
+ * `rawInput` carries.
+ */
+const ACTIONS: Readonly<Record<string, { action: string; field: string }>> = {
+  write_file: { action: "edit", field: "filePath" },
+  edit: { action: "edit", field: "filePath" },
+  bash: { action: "shell", field: "command" },
+  git_bash: { action: "shell", field: "command" },
+  powershell: { action: "shell", field: "command" },
+  "process.start": { action: "shell", field: "command" },
+  grep: { action: "grep", field: "pattern" },
+  web_fetch: { action: "webfetch", field: "url" },
+  web_search: { action: "websearch", field: "query" },
+  read_file: { action: "read", field: "filePath" },
+};
+
+/** The actions whose resource is a path, so it is normalised and may be outside. */
+const PATH_ACTIONS = new Set(["edit", "read"]);
+
+const slash = (value: string) => value.replaceAll("\\", "/");
+
+function refuse(reason: string): Mapping {
+  return { kind: "refuse", reason };
+}
+
+/**
+ * A path resource in the host's own form: slash-normalised and relative when it
+ * is inside the session directory, absolute when it is not. Nothing is resolved
+ * through links: the resource is the invocation value, not a canonical target.
+ */
+function pathResource(location: string, value: string): { resource: string; inside: boolean } {
+  if (!isAbsolute(location)) return { resource: slash(value), inside: false };
+  const absolute = resolve(location, value);
+  const rel = relative(resolve(location), absolute);
+  const inside = rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+  return inside ? { resource: slash(rel), inside } : { resource: slash(absolute), inside };
+}
+
+function outsideDirectory(value: unknown): string | undefined {
+  const pattern = (value as { invocation_pattern?: unknown })?.invocation_pattern;
+  if (typeof pattern !== "string" || pattern.length === 0) return undefined;
+  return `${slash(dirname(pattern))}/*`;
+}
+
+/** The `external_directory` globs an ask announces, in order, without duplicates. */
+function outsideGlobs(request: AcpPermissionRequest): string[] {
+  const globs: string[] = [];
+  for (const option of request.options ?? []) {
+    for (const permission of option._meta?.required_permissions ?? []) {
+      if (permission.scope !== "outside_directory") continue;
+      const glob = outsideDirectory(permission);
+      if (glob !== undefined && !globs.includes(glob)) globs.push(glob);
+    }
+  }
+  return globs;
+}
+
+/** The invocation value one tool asks with, from its announcement. */
+function valueOf(rawInput: unknown, field: string): string | undefined {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return undefined;
+  const value = (rawInput as Record<string, unknown>)[field];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Maps one ACP permission request to OpenCode checks, or refuses it. The refusal
+ * list is the fail-closed boundary: another session, an unknown or already used
+ * call, an oversized or shapeless invocation, or a mapped action whose resource
+ * is missing.
+ */
+export function map(input: MapInput): Mapping {
+  if (input.request.sessionId !== input.acpSessionId) return refuse("the request names another ACP session");
+  const id = input.request.toolCall?.toolCallId;
+  if (typeof id !== "string" || id.length === 0) return refuse("the request has no tool call id");
+  const announced = input.calls.get(id);
+  if (!announced) return refuse(`no announced tool call ${id} precedes this request`);
+  if (announced.consumed === true) return refuse(`the tool call ${id} was already asked about once`);
+  const tool = announced.tool;
+  const recorded = input.request.toolCall?._meta?.tool_name;
+  if (typeof recorded === "string" && recorded.length > 0 && recorded !== tool) {
+    return refuse(`the request names ${recorded} but the announced call ${id} names ${tool}`);
+  }
+
+  const known = ACTIONS[tool];
+  // The announced scope is Vibe's own list of what this call reaches outside the
+  // workdir, so it becomes the external-directory check before the action — for
+  // every tool, native or relayed (§4.2).
+  const globs = outsideGlobs(input.request);
+  if (known === undefined) {
+    // Not one of OpenCode's native actions: relayed whole, never dropped.
+    return { kind: "assert", tool, checks: [...external(globs), { action: "vibe", resources: [tool] }] };
+  }
+  const value = valueOf(announced.rawInput, known.field);
+  if (value === undefined) return refuse(`${tool} announced no ${known.field}, so it cannot be judged`);
+  const path = PATH_ACTIONS.has(known.action) ? pathResource(input.location, value) : undefined;
+  // A path action that resolves outside the session directory is external even
+  // when Vibe announced no scope for it.
+  if (globs.length === 0 && path !== undefined && !path.inside) globs.push(`${slash(dirname(path.resource))}/*`);
+  return {
+    kind: "assert",
+    tool,
+    checks: [...external(globs), { action: known.action, resources: [path?.resource ?? value] }],
+  };
+}
+
+/** The `external_directory` checks one ask carries, in order. */
+function external(globs: ReadonlyArray<string>): Check[] {
+  return globs.map((glob) => ({ action: "external_directory", resources: [glob] }));
+}
+
+/** What one assertion, or a chain of them, decided. */
+export type Outcome = "allowed" | "denied" | "rejected" | "interrupted";
+
+/**
+ * Runs the checks in order as *one* session-owned fiber, so the whole chain — the
+ * `external_directory` assertion and the action — is interrupted together by the
+ * fence and its finalizers run exactly once, whichever way the fiber ends.
+ *
+ * A typed failure is a denied request (a rule, or a rejection with feedback); a
+ * defect is OpenCode's plain rejection, which ends the step; an interrupt means
+ * the turn was fenced while the assertion was pending.
+ *
+ * The fiber is registered in the session's own set before it is awaited and
+ * removed when this call returns — only the completing fiber leaves the set, so
+ * an overlapping assertion stays reachable by the fence.
+ */
+export async function decide(
+  assert: Assert,
+  requests: ReadonlyArray<AssertRequest>,
+  fibers: Set<Fiber.Fiber<void, unknown>>,
+): Promise<Outcome> {
+  const chain = Effect.gen(function* () {
+    for (const request of requests) yield* assert(request);
+  });
+  const fiber = Effect.runFork(chain);
+  fibers.add(fiber);
+  try {
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    if (Exit.isSuccess(exit)) return "allowed";
+    if (Cause.hasInterrupts(exit.cause)) return "interrupted";
+    if (Cause.hasDies(exit.cause)) return "rejected";
+    return "denied";
+  } finally {
+    fibers.delete(fiber);
+  }
+}
+
+/**
+ * The ACP answer for one outcome: the unique `allow_once` option, the unique
+ * `reject_once` option, or a cancel when neither exists. No other option is ever
+ * selected, so a permanent, session-scoped or path-scoped grant cannot be issued.
+ */
+export function answer(
+  options: AcpPermissionOption[],
+  outcome: Outcome,
+): { optionId: string } | "cancelled" {
+  const wanted = outcome === "allowed" ? "allow_once" : outcome === "interrupted" ? undefined : "reject_once";
+  if (wanted === undefined) return "cancelled";
+  const matching = options.filter((option) => option.optionId === wanted);
+  const only = matching.length === 1 ? matching[0] : undefined;
+  return only?.optionId ? { optionId: only.optionId } : "cancelled";
+}

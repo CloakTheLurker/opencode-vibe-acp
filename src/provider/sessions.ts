@@ -1,0 +1,1353 @@
+// The session registry and the turn runner (ARCHITECTURE §3).
+//
+// One `vibe-acp` child per OpenCode session, spawned lazily; one persistent ACP
+// session inside it, whose mapping `opencodeSessionId → {vibeSessionId, seen}` is
+// persisted so a plugin restart reopens it with `session/load`. Every ask Vibe
+// makes reaches OpenCode through the public Effect assertion, so a fence or abort
+// interrupts a pending approval.
+//
+// What this object starts it also ends, through one retirement: `session.deleted`,
+// dispose, a lineage restart, a fence that cannot keep the child, and a child that
+// exits on its own all terminate that child's tree, and the next turn joins the
+// retirement before it respawns. A process this plugin did not start is never
+// signalled.
+//
+// Ported from the MIT-licensed opencode-vibe-agent, adapted to this plugin's
+// hand-rolled ACP client (one child per session, not the shared pool the `vibe`
+// tool uses).
+
+import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider";
+import { Effect, Fiber } from "effect";
+
+import { AcpClient } from "../acp-client.ts";
+import {
+  type AcpConfigOption,
+  type AcpPermissionOutcome,
+  type AcpPermissionRequest,
+  type AcpPromptBlock,
+  type AcpPromptResult,
+  type AcpSessionNewResult,
+  supportsImageInput,
+} from "../protocol.ts";
+import {
+  CLIENT_INFO,
+  STORAGE_SESSION,
+  UTILITY_SETTING,
+  parseMode,
+  type ApprovalMode,
+  type SessionKind,
+} from "./config.ts";
+import { sanitize } from "./redact.ts";
+import {
+  EMPTY_USAGE,
+  carryCounters,
+  contextFromUpdate,
+  countsFromResponse,
+  countsFromUpdate,
+  finishReason,
+  lastCallUsage,
+  sameCounts,
+  type Counts,
+  type TurnEvent,
+} from "./convert.ts";
+import {
+  MAX_IMAGES_PER_PROMPT,
+  NOTICE,
+  content,
+  followUp,
+  seedEndsWith,
+  transcript,
+  type ImageBlock,
+} from "./prompt.ts";
+import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts";
+import { AllowanceRefused, decideAllowance, requireIdentity, type AccountAnswer, type IdentityAnswer } from "./gate.ts";
+
+/** One request the plugin admits and runs. */
+export interface RunInput {
+  sessionID: string;
+  agent: string;
+  kind: SessionKind;
+  model: string;
+  thinking?: string;
+  mode?: ApprovalMode;
+  prompt: LanguageModelV3Prompt;
+  signal: AbortSignal;
+  emit: (event: TurnEvent) => void;
+}
+
+/** Public plugin storage, as the host exposes it. */
+export interface SessionStore {
+  get(key: string): Promise<unknown>;
+  set(key: string, value: unknown): Promise<void>;
+  remove(key: string): Promise<void>;
+}
+
+/** The session directory OpenCode reports, or a refusal. */
+export type DirectorySource = (sessionID: string) => Promise<string>;
+
+export interface Launcher {
+  readonly binary: string | undefined;
+  readonly args?: readonly string[];
+  readonly env: NodeJS.ProcessEnv;
+}
+
+export interface SessionOptions {
+  readonly launcher: Launcher;
+  readonly store: SessionStore;
+  /** The public Effect assertion, `ctx.permission.assert`. */
+  readonly assert: Assert;
+  /** `ctx.session.get`'s location, read once per session (ARCHITECTURE §3.1). */
+  readonly directory: DirectorySource;
+  /** Decision trace: used by tests and by the packaged gates, never for secrets. */
+  readonly note?: (event: string, data?: Record<string, unknown>) => void;
+  /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
+  readonly cancelSettleMs?: number;
+}
+
+/** How long `session/cancel` gets before the tree is retired. */
+const CANCEL_SETTLE_MS = 5_000;
+
+/**
+ * The updates Vibe emits only after it has taken a prompt (§3.1). Anything absent
+ * here is bookkeeping it sends on its own schedule, so none of it says the prompt
+ * arrived.
+ */
+const ACCEPTANCE = new Set([
+  "user_message_chunk",
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "tool_call",
+  "tool_call_update",
+  "plan",
+]);
+
+/** What storage keeps for one OpenCode session (§3.1). No user text is stored. */
+export interface Seen {
+  readonly count: number;
+  readonly hash: string;
+}
+
+/** One ACP call announced in the stream; the permission request carries only its id. */
+interface Call extends AnnouncedCall {
+  consumed: boolean;
+  settled: boolean;
+}
+
+/** What one in-flight turn holds. */
+interface Live {
+  readonly sessionID: string;
+  readonly agent: string;
+  readonly emit: (event: TurnEvent) => void;
+  readonly fenced: { value: boolean };
+  readonly finished: { value: boolean };
+  /** Set when the turn starts closing: every later ask is cancelled, never asserted. */
+  readonly closing: { value: boolean };
+  /** Every call of this turn, by ACP call id: announced, consumed and settled. */
+  readonly calls: Map<string, Call>;
+  readonly fibers: Set<Fiber.Fiber<void, unknown>>;
+  /** Set once this turn's prompt was sent; later usage updates are its own. */
+  delivered: boolean;
+  /** The count this turn's prompt delivers, which is what an acknowledgement records. */
+  seen?: Seen;
+  /** Set once Vibe showed it took this prompt: evidence, or a successful response. */
+  accepted?: boolean;
+  /** The accepted-message count this prompt leaves behind, when the count is known. */
+  messages?: number;
+  /** The marker this turn wrote, kept so an unsettled turn blocks the next one here too. */
+  marker?: { readonly inflight: Seen; readonly prior?: Seen; readonly messages?: number };
+  /** Set by the first notification after the prompt: Vibe took the request. */
+  acknowledged?: boolean;
+  /** The durable write that acknowledgement issued, joined before the turn records. */
+  ack?: Promise<void>;
+  /** The prompt this turn waits on, so a cancel can be raced against it. */
+  pending?: Promise<unknown>;
+  /** The turn's one join: every terminal path awaits this exact promise. */
+  join?: Promise<void>;
+  /** The turn's one stop: a second fence awaits it instead of returning early. */
+  stop?: Promise<void>;
+  /** The last cumulative counters seen while this turn's prompt was in flight. */
+  usage?: Counts;
+  /** The snapshot immediately before `usage`, so the final call's prompt is a delta. */
+  before?: Counts;
+  /** Vibe's measurement of its newest model call (`usage_update.used`), if any. */
+  context?: number;
+  /** Set while the prompt request is in flight, so only its own updates count. */
+  prompting?: boolean;
+  /**
+   * Resolves when a cancelled turn abandons its prompt: a retired child may never
+   * answer it, so the turn must not wait for a reply that cannot come (§3.5).
+   */
+  readonly abandoned: Promise<void>;
+  readonly abandon: () => void;
+}
+
+interface Entry {
+  readonly sessionID: string;
+  /** The session directory; the child's cwd and the resource base. */
+  cwd: string;
+  child?: AcpClient;
+  /** The retirement of the child this entry last owned, joined before a respawn. */
+  closing?: Promise<void>;
+  /**
+   * A retirement whose tree could not be confirmed gone (§3.5). Nothing new starts
+   * beside it: the next turn retries the teardown and refuses while it still cannot
+   * be proven.
+   */
+  unconfirmed?: { readonly client: AcpClient; readonly note: string };
+  /** The persistent ACP session, reopened with `session/load` after a restart. */
+  vibeSessionId?: string;
+  seen?: Seen;
+  /** Cumulative counters as of `session/new` or `session/load` (ARCHITECTURE §3.6). */
+  baseline?: Counts;
+  /** The model whose gate passed on this ACP session. */
+  checkedModel?: string;
+  /**
+   * Why the session may not be resumed at all (§3.1): a request reached Vibe and
+   * whether it ran was never recorded.
+   */
+  stale?: string;
+  /** How many user messages this Vibe session has accepted (§3.1). */
+  messages?: number;
+  /**
+   * A row whose in-flight marker outlived its turn, kept instead of refused
+   * outright: the reopened session's replay decides whether those messages arrived.
+   */
+  unverified?: { readonly inflight: Seen; readonly prior?: Seen; readonly messages?: number };
+  /** The user messages a `session/load` replay carried, in arrival order. */
+  replayed?: string[];
+  /** The `messageId` `replayed` ends with, so that message's chunks concatenate. */
+  replayId?: string;
+  /** Set while a `session/load` replay is arriving, so its updates are dropped. */
+  loading: boolean;
+  /** The config options in force: present while the session is open in this child. */
+  options?: ReadonlyArray<AcpConfigOption>;
+  /** The runtime's own `promptCapabilities.image`, read from `initialize` (§3.2). */
+  image: boolean;
+  /**
+   * What this child's session wrote itself, so a matching value can be trusted as
+   * ownership rather than inheritance (§3.2).
+   */
+  pinned?: { readonly model: string; readonly thinking?: string };
+  live?: Live;
+}
+
+/** What one turn sends: the seed of a new session, or the inputs not yet delivered. */
+interface Plan {
+  readonly seedSession: boolean;
+  readonly restart: boolean;
+  readonly seed: string;
+  /** Every user message of this request, which becomes the new `seen`. */
+  readonly all: ReadonlyArray<string>;
+  /** The images those messages carry, parallel to `all`. */
+  readonly images: ReadonlyArray<ReadonlyArray<ImageBlock>>;
+  /** The lineage key of each of those messages, parallel to `all`. */
+  readonly keys: ReadonlyArray<string>;
+}
+
+/**
+ * Why an OpenCode session is refused for good (§3.1): a request reached Vibe and
+ * whether it ran was never recorded, so no prompt may be sent on that session again.
+ */
+const CANNOT_RESUME =
+  "vibe: this OpenCode session cannot be resumed. Its previous request reached Vibe, but the plugin was " +
+  "not able to record that the request was accepted, so whether it ran is unknown. Nothing was sent again: " +
+  "start a new OpenCode session and send the message there rather than replaying a prompt that may already " +
+  "have taken effect.";
+
+function hash(keys: ReadonlyArray<string>): string {
+  return createHash("sha256").update(JSON.stringify(keys)).digest("hex");
+}
+
+function seenOf(keys: ReadonlyArray<string>): Seen {
+  return { count: keys.length, hash: hash(keys) };
+}
+
+function isSeen(value: unknown): value is Seen {
+  if (!value || typeof value !== "object") return false;
+  const seen = value as Record<string, unknown>;
+  return (
+    typeof seen.count === "number" && Number.isInteger(seen.count) && seen.count >= 0 && typeof seen.hash === "string"
+  );
+}
+
+/** Whether a stored value is an accepted-message count. */
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+/**
+ * The lineage rule of §3.4 as data: the request extends what was delivered when the
+ * first `seen.count` user-message keys hash to `seen.hash` and at least that many are
+ * present. Anything else — an edit, a revert, a fork, a provider switch, a host
+ * compaction, or the same text carrying a different image — is a restart.
+ */
+function extendsDelivered(seen: Seen | undefined, keys: ReadonlyArray<string>): boolean {
+  if (seen === undefined) return false;
+  if (keys.length < seen.count) return false;
+  return hash(keys.slice(0, seen.count)) === seen.hash;
+}
+
+/** Why a request was refused before it could act; every one is a fail-closed path. */
+export class Refused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "Refused";
+  }
+}
+
+/** The one refusal of a turn the fence already stopped. */
+function cancelled(): Refused {
+  return new Refused("vibe: the request was cancelled");
+}
+
+export class Sessions {
+  private readonly entries = new Map<string, Entry>();
+  private readonly queues = new Map<string, Promise<void>>();
+  private readonly pending = new Set<Promise<void>>();
+  /** Sessions that were deleted: nothing may spawn for them again. */
+  private readonly closed = new Set<string>();
+  private disposed = false;
+  private readonly options: SessionOptions;
+
+  constructor(options: SessionOptions) {
+    this.options = options;
+  }
+
+  private note(event: string, data?: Record<string, unknown>): void {
+    this.options.note?.(event, data);
+  }
+
+  /** Runs one request; a non-primary kind is refused with its setting (§3.3). */
+  async run(input: RunInput): Promise<void> {
+    if (input.kind !== "primary") {
+      throw new Refused(
+        `vibe: a ${input.kind} request is not served by Vibe. Vibe keeps its own title and compaction, and a ` +
+          `second Vibe session is still an agent session. Point ${UTILITY_SETTING[input.kind]} in your OpenCode ` +
+          "configuration; nothing was sent to Vibe.",
+      );
+    }
+    this.launchable(input.sessionID);
+    this.note("turn.queued", { sessionID: input.sessionID });
+    return this.serialised(input.sessionID, () => this.turn(input));
+  }
+
+  /** `session.deleted` and every other external stop. Idempotent. */
+  async stop(sessionID: string, reason: string): Promise<void> {
+    this.closed.add(sessionID);
+    const entry = this.entries.get(sessionID);
+    if (!entry) return;
+    if (entry.live) await this.fence(entry.live, reason);
+    await this.retire(entry, "graceful");
+    if (this.entries.get(sessionID) === entry) this.entries.delete(sessionID);
+  }
+
+  /** Fences every live turn and terminates every child this object started. */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    const entries = [...this.entries.values()];
+    await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)));
+    await Promise.all(entries.map((entry) => this.retire(entry, "graceful")));
+    this.entries.clear();
+    await Promise.allSettled([...this.pending]);
+  }
+
+  /** Whether this plugin instance may still start a child for a session. */
+  private launchable(sessionID: string): void {
+    if (this.disposed) throw new Refused("vibe: the plugin is shutting down");
+    if (this.closed.has(sessionID)) throw new Refused("vibe: the session was deleted, so this request is refused");
+  }
+
+  /** A per-session queue, so two prompts of one session never interleave (§3.1). */
+  private serialised(sessionID: string, work: () => Promise<void>): Promise<void> {
+    const previous = this.queues.get(sessionID) ?? Promise.resolve();
+    const next = previous.then(work, work);
+    const tracked = next.finally(() => {
+      if (this.queues.get(sessionID) === tracked) this.queues.delete(sessionID);
+    });
+    this.queues.set(sessionID, tracked);
+    this.pending.add(tracked);
+    void tracked.finally(() => this.pending.delete(tracked)).catch(() => {});
+    return tracked;
+  }
+
+  // --------------------------------------------------------------------- turn
+
+  private async turn(input: RunInput): Promise<void> {
+    const sessionID = input.sessionID;
+    this.launchable(sessionID);
+    const cwd = await this.options.directory(sessionID);
+    if (!isAbsolute(cwd) || !isDirectory(cwd)) {
+      throw new Refused(`vibe: the session directory ${cwd} is not an existing local directory, so the request is refused`);
+    }
+    const entry = this.entry(sessionID, cwd);
+    const rendered = transcript(input.prompt);
+    await this.restore(entry);
+    // A row left behind by a host that died mid-request is checked against the
+    // reopened session's replay, never resumed blindly.
+    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, rendered.keys)) {
+      entry.stale = CANNOT_RESUME;
+    }
+    if (entry.stale !== undefined) throw new Refused(entry.stale);
+    // Checked after the restore, so a request aborted while the mapping was being
+    // read never spawns a child and never leaves one to join.
+    if (input.signal.aborted) {
+      input.emit({ type: "finish", reason: "stop", raw: "aborted before start" });
+      return;
+    }
+    const unverified = entry.unverified !== undefined;
+    const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, rendered.keys);
+    const seedSession = !unverified && (entry.vibeSessionId === undefined || restart);
+    const plan: Plan = {
+      seedSession,
+      restart,
+      seed: rendered.seed,
+      all: rendered.users,
+      images: rendered.userImages,
+      keys: rendered.keys,
+    };
+
+    let abandon = () => {};
+    const abandoned = new Promise<void>((resolve) => {
+      abandon = resolve;
+    });
+    const live: Live = {
+      sessionID,
+      agent: input.agent,
+      abandoned,
+      abandon,
+      emit: input.emit,
+      fenced: { value: false },
+      finished: { value: false },
+      closing: { value: false },
+      calls: new Map(),
+      fibers: new Set(),
+      delivered: false,
+    };
+    entry.live = live;
+    try {
+      await this.start(entry, live, input, plan);
+    } finally {
+      if (entry.live === live) entry.live = undefined;
+    }
+  }
+
+  private entry(sessionID: string, cwd: string): Entry {
+    const existing = this.entries.get(sessionID);
+    if (existing) {
+      existing.cwd = cwd;
+      return existing;
+    }
+    const created: Entry = { sessionID, cwd, loading: false, image: false };
+    this.entries.set(sessionID, created);
+    return created;
+  }
+
+  /** Reads the persisted mapping once per entry (ARCHITECTURE §3.1). */
+  private async restore(entry: Entry): Promise<void> {
+    if (entry.vibeSessionId !== undefined) return;
+    const value = await this.options.store.get(STORAGE_SESSION + entry.sessionID).catch(() => undefined);
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return;
+    if (isSeen(record.inflight)) {
+      const marker = record.inflight as { readonly messages?: unknown };
+      entry.vibeSessionId = record.vibeSessionId;
+      entry.unverified = {
+        inflight: record.inflight,
+        ...(isSeen(record.seen) ? { prior: record.seen } : {}),
+        ...(isCount(marker.messages) ? { messages: marker.messages } : {}),
+      };
+      return;
+    }
+    entry.vibeSessionId = record.vibeSessionId;
+    if (isSeen(record.seen)) entry.seen = record.seen;
+    if (isCount(record.messages)) entry.messages = record.messages;
+  }
+
+  /**
+   * Records the delivered count as soon as Vibe shows it took the prompt (§3.1): its
+   * first notification that can only follow an accepted prompt is that evidence, so
+   * a host that dies later leaves a resumable row instead of a marker nothing can settle.
+   */
+  private acknowledge(entry: Entry, live: Live | undefined): void {
+    if (live === undefined || live.accepted !== true || live.closing.value || live.acknowledged === true) return;
+    live.acknowledged = true;
+    const seen = live.seen;
+    const vibeSessionId = entry.vibeSessionId;
+    if (seen === undefined || vibeSessionId === undefined) return;
+    if (live.messages !== undefined) entry.messages = live.messages;
+    entry.unverified = undefined;
+    live.ack = this.options.store
+      .set(STORAGE_SESSION + entry.sessionID, {
+        vibeSessionId,
+        seen,
+        ...(live.messages === undefined ? {} : { messages: live.messages }),
+      })
+      .catch(() => {});
+  }
+
+  /**
+   * Collects the user messages of a `session/load` replay (§3.1). Vibe replays what
+   * it emitted, one journal entry under one `messageId`, so consecutive chunks that
+   * share an id are one message.
+   */
+  private replay(entry: Entry, update: Record<string, unknown> & { sessionUpdate?: string }): void {
+    if (update.sessionUpdate !== "user_message_chunk") return;
+    const text = contentOf(update);
+    if (text === undefined) return;
+    const id = typeof update.messageId === "string" ? update.messageId : undefined;
+    const replayed = (entry.replayed ??= []);
+    const last = replayed[replayed.length - 1];
+    if (last !== undefined && entry.replayId === id) {
+      replayed[replayed.length - 1] = last + text;
+      return;
+    }
+    replayed.push(text);
+    entry.replayId = id;
+  }
+
+  /**
+   * Reconciles a row whose in-flight marker outlived its turn (§3.1), on the replay
+   * the reopened session just carried.
+   */
+  private async confirm(entry: Entry, users: ReadonlyArray<string>): Promise<void> {
+    const unverified = entry.unverified;
+    if (unverified === undefined) return;
+    const { inflight, prior } = unverified;
+    const last = entry.replayed?.[entry.replayed.length - 1];
+    const seeded = users[inflight.count - 1];
+    const expected = prior === undefined ? seeded : followUp(users.slice(prior.count, inflight.count));
+    const proven =
+      last !== undefined &&
+      expected !== undefined &&
+      unverified.messages !== undefined &&
+      (entry.replayed?.length ?? 0) === unverified.messages + 1 &&
+      (prior === undefined ? seedEndsWith(last, expected) : last === expected);
+    if (!proven) {
+      throw new Refused(
+        "vibe: the saved Vibe session was reopened, but its replay does not contain the message the previous " +
+          "request sent, so that request cannot be confirmed. A compacted or trimmed replay cannot prove the " +
+          "message never arrived, so nothing was sent: start a new OpenCode session to continue.",
+      );
+    }
+    entry.seen = inflight;
+    entry.unverified = undefined;
+    await this.persist(entry, inflight, unverified.messages + 1);
+  }
+
+  /** Records the messages this turn is about to send, before it sends them (§3.1). */
+  private async mark(entry: Entry, delivering: Seen): Promise<void> {
+    if (entry.vibeSessionId === undefined) return;
+    const key = STORAGE_SESSION + entry.sessionID;
+    const row: Record<string, unknown> = {
+      vibeSessionId: entry.vibeSessionId,
+      ...(entry.seen === undefined ? {} : { seen: entry.seen }),
+      ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+      inflight: { ...delivering, ...(entry.messages === undefined ? {} : { messages: entry.messages }) },
+    };
+    try {
+      await this.options.store.set(key, row);
+    } catch (error) {
+      throw new Refused(
+        `vibe: the request could not be recorded before it was sent (${sanitize(error, 200)}), so nothing was sent ` +
+          "to Vibe. Send the message again once storage is available.",
+      );
+    }
+  }
+
+  /** Takes back a marker written for a prompt that was never sent (§3.1). */
+  private async unmark(entry: Entry): Promise<void> {
+    if (entry.vibeSessionId === undefined) return;
+    const key = STORAGE_SESSION + entry.sessionID;
+    try {
+      await this.options.store.set(key, {
+        vibeSessionId: entry.vibeSessionId,
+        ...(entry.seen === undefined ? {} : { seen: entry.seen }),
+        ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+      });
+    } catch {
+      // The marker stays, and the session stays refused.
+    }
+  }
+
+  /** Stores the delivered count and hash (§3.1). The in-memory value moves even when the write fails. */
+  private async persist(entry: Entry, seen: Seen, messages?: number): Promise<Error | undefined> {
+    if (entry.vibeSessionId === undefined) return undefined;
+    entry.seen = seen;
+    entry.unverified = undefined;
+    if (messages !== undefined) entry.messages = messages;
+    const key = STORAGE_SESSION + entry.sessionID;
+    try {
+      await this.options.store.set(key, {
+        vibeSessionId: entry.vibeSessionId,
+        seen,
+        ...(messages === undefined ? {} : { messages }),
+      });
+      return undefined;
+    } catch (error) {
+      try {
+        await this.options.store.remove(key);
+      } catch (removal) {
+        entry.stale = CANNOT_RESUME;
+        return new Error(
+          `vibe: the session mapping could not be stored (${sanitize(error, 200)}) or invalidated ` +
+            `(${sanitize(removal, 200)}), so automatic resume is unsafe: start a fresh OpenCode session to continue`,
+          { cause: error },
+        );
+      }
+      return new Error(
+        `vibe: the session mapping was not stored (${sanitize(error, 300)}), so the next plugin restart starts a ` +
+          "fresh Vibe session instead of resuming this one",
+        { cause: error },
+      );
+    }
+  }
+
+  private async start(entry: Entry, live: Live, input: RunInput, plan: Plan): Promise<void> {
+    const onAbort = () => {
+      void this.fence(live, "aborted");
+    };
+    input.signal.addEventListener("abort", onAbort, { once: true });
+    let failure: unknown;
+    let response: AcpPromptResult | undefined;
+    try {
+      if (plan.restart) await this.restart(entry);
+      if (live.fenced.value) throw cancelled();
+      const client = await this.connection(entry, live);
+      const opened = await this.open(client, entry, live);
+      if (entry.unverified !== undefined) await this.confirm(entry, plan.all);
+      const options = await this.control(client, entry, live, input);
+      await this.allowance(client, entry, live, input.model, options);
+      if (live.fenced.value) return;
+      this.attested(entry, options, input);
+      if (plan.restart) live.emit({ type: "text", text: NOTICE });
+      const delivered = entry.seen?.count ?? 0;
+      const text = plan.seedSession ? plan.seed : followUp(plan.all.slice(delivered));
+      const images = !entry.image
+        ? []
+        : plan.images.slice(delivered).flat().slice(0, MAX_IMAGES_PER_PROMPT);
+      if (text.length === 0) {
+        throw new Refused(
+          "vibe: this request adds no user message to the conversation, so nothing was sent to Vibe. If the " +
+            "previous turn ended with an unknown outcome, send the message again rather than retrying it.",
+        );
+      }
+      const delivering = seenOf(plan.keys);
+      live.seen = delivering;
+      live.messages = entry.messages === undefined ? undefined : entry.messages + 1;
+      live.marker = {
+        inflight: { ...delivering, ...(entry.messages === undefined ? {} : { messages: entry.messages }) },
+        ...(entry.seen === undefined ? {} : { prior: entry.seen }),
+        ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+      };
+      await this.mark(entry, delivering);
+      try {
+        if (live.fenced.value) throw cancelled();
+        this.attested(entry, options, input);
+      } catch (error) {
+        await this.unmark(entry);
+        throw error;
+      }
+      live.prompting = true;
+      const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live);
+      live.delivered = true;
+      live.pending = pending;
+      const settle = pending.then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      const raced = await Promise.race([
+        settle,
+        live.abandoned.then(() => ({ ok: false as const, error: cancelled() })),
+      ]);
+      if (raced.ok) {
+        response = raced.value;
+        live.accepted = true;
+      } else throw raced.error;
+    } catch (error) {
+      failure = error;
+    } finally {
+      live.prompting = false;
+      input.signal.removeEventListener("abort", onAbort);
+      await this.joinFibers(live);
+      if (live.ack) await live.ack;
+      const unmarked =
+        live.delivered && live.accepted !== true && !live.fenced.value && refusedBeforeAdmission(failure);
+      if (unmarked) await this.unmark(entry);
+      else if (live.delivered && live.accepted !== true && live.marker !== undefined) {
+        entry.unverified = live.marker;
+      }
+      const stored = live.accepted === true ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined;
+      const cumulative = countsFromResponse(response?.usage) ?? live.usage;
+      const usage = lastCallUsage(cumulative, live.before, live.context, entry.baseline) ?? EMPTY_USAGE;
+      entry.baseline = carryCounters(cumulative, entry.baseline);
+      if (live.stop) await live.stop;
+      if (live.fenced.value) this.stopped(live, "cancelled", usage);
+      else if (failure !== undefined || stored !== undefined) this.stopped(live, "failed", usage);
+      else if (response !== undefined) this.finish(live, usage, response);
+      failure ??= stored;
+    }
+    this.note("turn.ended", { sessionID: entry.sessionID, fenced: live.fenced.value });
+    if (live.fenced.value) return;
+    if (failure !== undefined) throw failure;
+  }
+
+  /**
+   * Sends this turn's prompt, and recovers the one refusal that would otherwise wedge
+   * the session for good (§3.1): a child killed mid-turn leaves Vibe's own turn
+   * running, and every later prompt is refused with the stale-turn message. Nothing of
+   * such a prompt was admitted, so cancelling the turn nobody is waiting for and
+   * sending the identical prompt once is safe. Exactly one retry.
+   */
+  private async dispatch(
+    client: AcpClient,
+    entry: Entry,
+    sessionId: string,
+    prompt: ReadonlyArray<AcpPromptBlock>,
+    live: Live,
+  ): Promise<AcpPromptResult> {
+    try {
+      return await client.promptBlocks(sessionId, [...prompt]);
+    } catch (error) {
+      if (live.fenced.value || !turnStillRunning(error)) throw error;
+      this.note("turn.orphaned", { sessionID: entry.sessionID });
+      client.cancel(sessionId);
+      if (live.fenced.value) throw error;
+      return await client.promptBlocks(sessionId, [...prompt]);
+    }
+  }
+
+  // -------------------------------------------------------------- connection
+
+  /** Spawns the child on first use and keeps it for later turns (§3.1). */
+  private async connection(entry: Entry, live: Live): Promise<AcpClient> {
+    if (entry.closing) await entry.closing;
+    await this.reap(entry);
+    if (live.fenced.value) throw cancelled();
+    const existing = entry.child;
+    if (existing) return existing;
+    const launcher = this.options.launcher;
+    if (!launcher.binary) {
+      throw new Refused(
+        "vibe: no `vibe-acp` was found. Set the plugin option `binary` to its absolute path, or install the " +
+          "official Vibe runtime so it is on PATH.",
+      );
+    }
+    if (this.disposed || this.closed.has(entry.sessionID)) throw new Refused("vibe: the session is closed");
+    const client = new AcpClient({
+      command: launcher.binary,
+      args: [...(launcher.args ?? [])],
+      cwd: entry.cwd,
+      env: launcher.env,
+      onSessionUpdate: (sessionId, update) => this.update(entry, sessionId, update as unknown as Record<string, unknown>),
+      onPermissionRequest: (request) => this.permission(entry, request),
+      onExit: () => this.exited(entry, client),
+    });
+    entry.child = client;
+    this.note("child.started", { sessionID: entry.sessionID });
+    try {
+      const init = await client.initialize(CLIENT_INFO, { timeoutMs: 60_000 });
+      entry.image = supportsImageInput(init);
+    } catch (error) {
+      await this.retire(entry, "immediate");
+      throw error;
+    }
+    return client;
+  }
+
+  /**
+   * Opens the ACP session: `session/new` for a session this plugin has not seen,
+   * `session/load` for one it has (ARCHITECTURE §3.1).
+   */
+  private async open(client: AcpClient, entry: Entry, live: Live): Promise<AcpSessionNewResult> {
+    if (entry.options !== undefined && entry.vibeSessionId !== undefined && entry.unverified === undefined) {
+      this.note("session.reused", { sessionID: entry.sessionID });
+      return { sessionId: entry.vibeSessionId, configOptions: [...(entry.options ?? [])] };
+    }
+    if (entry.vibeSessionId === undefined) {
+      const created = await client.newSession(entry.cwd);
+      entry.vibeSessionId = created.sessionId;
+      entry.baseline = { input: 0, cached: 0, output: 0 };
+      entry.messages = 0;
+      entry.options = created.configOptions ?? [];
+      this.note("session.created", { sessionID: entry.sessionID });
+      return created;
+    }
+    const sessionId = entry.vibeSessionId;
+    entry.loading = true;
+    entry.replayed = [];
+    entry.replayId = undefined;
+    entry.pinned = undefined;
+    try {
+      const loaded = await client.loadSession(sessionId, entry.cwd);
+      entry.options = loaded.configOptions ?? [];
+      if (entry.messages === undefined) entry.messages = entry.replayed?.length;
+      this.note("session.loaded", { sessionID: entry.sessionID });
+      return { ...loaded, sessionId };
+    } catch (error) {
+      if (live.fenced.value) throw cancelled();
+      throw loadFailure(sessionId, error);
+    } finally {
+      entry.loading = false;
+    }
+  }
+
+  /**
+   * A lineage change: the stored mapping is dropped and the child that served it is
+   * retired, so the seeded session starts on a child that has seen nothing (§3.4).
+   */
+  private async restart(entry: Entry): Promise<void> {
+    this.note("session.restarted", { sessionID: entry.sessionID, reason: "lineage" });
+    entry.vibeSessionId = undefined;
+    entry.seen = undefined;
+    entry.messages = undefined;
+    try {
+      await this.options.store.remove(STORAGE_SESSION + entry.sessionID);
+    } catch (error) {
+      throw new Error(
+        `vibe: the dropped session mapping could not be removed (${sanitize(error, 300)}), so the next turn would ` +
+          "reopen the old Vibe session",
+        { cause: error },
+      );
+    }
+    await this.retire(entry, "graceful");
+  }
+
+  // ------------------------------------------------------------------ controls
+
+  /**
+   * model, then thinking, then mode, each checked against the answer Vibe returns
+   * and the whole snapshot verified afterwards (§3.2).
+   */
+  private async control(
+    client: AcpClient,
+    entry: Entry,
+    live: Live,
+    input: RunInput,
+  ): Promise<ReadonlyArray<AcpConfigOption>> {
+    try {
+      let current = entry.options ?? [];
+      const pinned = entry.pinned;
+      current = await this.select(client, entry, live, current, "model", input.model, pinned?.model === input.model);
+      if (input.thinking !== undefined) {
+        current = await this.select(
+          client,
+          entry,
+          live,
+          current,
+          "thinking",
+          input.thinking,
+          pinned?.model === input.model && pinned.thinking === input.thinking,
+        );
+      }
+      current = await this.select(client, entry, live, current, "mode", parseMode(input.mode), true);
+      this.verify(current, input);
+      return current;
+    } catch (error) {
+      entry.options = undefined;
+      await this.retire(entry, "immediate");
+      throw error;
+    }
+  }
+
+  /** The whole effective snapshot, checked against what the turn asked for (§3.2). */
+  private attested(entry: Entry, options: ReadonlyArray<AcpConfigOption>, input: RunInput): void {
+    const latest = entry.options ?? options;
+    if (option(latest, "model")?.currentValue !== option(options, "model")?.currentValue) {
+      entry.checkedModel = undefined;
+    }
+    try {
+      this.verify(latest, input);
+    } catch (error) {
+      entry.options = undefined;
+      entry.pinned = undefined;
+      throw error;
+    }
+    if (entry.checkedModel === undefined) {
+      throw new Refused(
+        "vibe: Vibe switched the active model while the account was being checked, so nothing was sent. Send the " +
+          "message again; the next turn re-applies the chosen model and re-checks the account.",
+      );
+    }
+  }
+
+  private verify(options: ReadonlyArray<AcpConfigOption>, input: RunInput): void {
+    const wanted: Array<readonly [string, string]> = [
+      ["model", input.model],
+      ["mode", parseMode(input.mode)],
+    ];
+    if (input.thinking !== undefined) wanted.push(["thinking", input.thinking]);
+    for (const [configId, value] of wanted) {
+      const effective = option(options, configId)?.currentValue;
+      if (effective === value) continue;
+      throw new Refused(
+        `vibe: Vibe's final settings report the effective ${configId} option as ` +
+          `${typeof effective === "string" ? `"${effective}"` : "unknown"} instead of "${value}", so the request is ` +
+          "refused rather than run on a setting the user did not choose.",
+      );
+    }
+  }
+
+  /**
+   * Writes one option and requires the answer to confirm it. `settled` says a matching
+   * value needs no write: true for the mode, which is the session's own, and for a
+   * model or level this session already wrote.
+   */
+  private async select(
+    client: AcpClient,
+    entry: Entry,
+    live: Live,
+    options: ReadonlyArray<AcpConfigOption>,
+    configId: string,
+    value: string,
+    settled: boolean,
+  ): Promise<ReadonlyArray<AcpConfigOption>> {
+    if (settled && option(options, configId)?.currentValue === value) return options;
+    if (live.fenced.value) throw cancelled();
+    let response: ReadonlyArray<AcpConfigOption> | null | undefined;
+    try {
+      response = await client.setConfigOption(entry.vibeSessionId ?? "", configId, value);
+    } catch (error) {
+      if (live.fenced.value) throw cancelled();
+      throw new Refused(`vibe: Vibe rejected the ${configId} option "${value}", so the request is refused (${sanitize(error, 300)})`);
+    }
+    const next = response ?? undefined;
+    const effective = next === undefined ? undefined : option(next, configId)?.currentValue;
+    if (next === undefined || effective !== value) {
+      throw new Refused(
+        `vibe: Vibe reports the effective ${configId} option as ` +
+          `${typeof effective === "string" ? `"${effective}"` : "unknown"} after selecting "${value}", so the request ` +
+          "is refused rather than run on a setting the user did not choose.",
+      );
+    }
+    entry.options = next;
+    this.own(entry, configId, value, options, next);
+    return next;
+  }
+
+  /** What a confirmed write leaves this session owning (§3.2). */
+  private own(
+    entry: Entry,
+    configId: string,
+    value: string,
+    before: ReadonlyArray<AcpConfigOption>,
+    after: ReadonlyArray<AcpConfigOption>,
+  ): void {
+    if (configId === "model") {
+      entry.pinned = { model: value };
+      return;
+    }
+    if (configId !== "thinking") return;
+    const active = option(after, "model")?.currentValue;
+    const previous = option(before, "model")?.currentValue;
+    entry.pinned = typeof active === "string" && active === previous ? { model: active, thinking: value } : undefined;
+  }
+
+  /**
+   * The gate: the two whoami extensions before the first prompt of each Vibe session
+   * and after any effective model change. It runs after the model selection, so the
+   * account answer describes the session's active model.
+   */
+  private async allowance(
+    client: AcpClient,
+    entry: Entry,
+    live: Live,
+    model: string,
+    options: ReadonlyArray<AcpConfigOption>,
+  ): Promise<void> {
+    const effective = option(options, "model")?.currentValue;
+    const key = typeof effective === "string" && effective.length > 0 ? effective : model;
+    if (entry.checkedModel === key) return;
+    const sessionId = entry.vibeSessionId ?? "";
+    try {
+      requireIdentity((await client.readIdentity(sessionId)) as IdentityAnswer);
+      decideAllowance((await client.readAccount(sessionId)) as AccountAnswer);
+    } catch (error) {
+      if (live.fenced.value) throw cancelled();
+      if (error instanceof Refused || error instanceof AllowanceRefused) throw error;
+      throw new Refused(`vibe: the credential check failed, so the request is refused (${sanitize(error, 400)})`);
+    }
+    entry.checkedModel = key;
+  }
+
+  // -------------------------------------------------------------------- stream
+
+  private update(entry: Entry, sessionId: string, update: Record<string, unknown>): void {
+    if (entry.vibeSessionId !== undefined && sessionId !== entry.vibeSessionId) return;
+    const live = entry.live;
+    const kind = update.sessionUpdate;
+    if (live?.delivered === true && typeof kind === "string" && ACCEPTANCE.has(kind)) live.accepted = true;
+    this.acknowledge(entry, live);
+    if (update.sessionUpdate === "usage_update") {
+      const counts = countsFromUpdate(update);
+      if (counts === undefined) return;
+      if (live?.delivered === true) {
+        if (live.prompting) {
+          const next = carryCounters(counts, live.usage ?? entry.baseline) ?? counts;
+          const seen = live.usage;
+          if (seen === undefined) {
+            live.before = entry.baseline;
+            live.context = undefined;
+          } else if (!sameCounts(seen, next)) {
+            live.before = seen;
+            live.context = undefined;
+          }
+          live.usage = next;
+          const measured = contextFromUpdate(update);
+          if (measured !== undefined) live.context = measured;
+        }
+        return;
+      }
+      entry.baseline = carryCounters(counts, entry.baseline);
+      return;
+    }
+    if (entry.loading) {
+      this.replay(entry, update as Record<string, unknown> & { sessionUpdate?: string });
+      return;
+    }
+    if (update.sessionUpdate === "config_option_update") {
+      const options = update.configOptions;
+      if (!Array.isArray(options)) return;
+      const current = entry.options;
+      if (current === undefined) return;
+      const pushed = options as ReadonlyArray<AcpConfigOption>;
+      if (sameOptions(pushed, current)) return;
+      if (option(pushed, "model")?.currentValue !== option(current, "model")?.currentValue) {
+        entry.checkedModel = undefined;
+      }
+      entry.pinned = undefined;
+      entry.options = pushed;
+      return;
+    }
+    if (!live || live.fenced.value) return;
+    switch (update.sessionUpdate) {
+      case "user_message_chunk":
+        return;
+      case "agent_message_chunk": {
+        const text = contentOf(update);
+        if (text) live.emit({ type: "text", text });
+        return;
+      }
+      case "agent_thought_chunk": {
+        const text = contentOf(update);
+        if (text) live.emit({ type: "reasoning", text });
+        return;
+      }
+      case "tool_call":
+      case "tool_call_update": {
+        this.track(live, update);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /**
+   * One call's whole life: the `tool-call` part the first time it is announced, the
+   * `tool-result` part when it reaches a terminal state, each exactly once.
+   */
+  private track(live: Live, update: Record<string, unknown>): void {
+    const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
+    if (id === undefined) return;
+    const tool = toolName(update);
+    const rawInput = update.rawInput;
+    let call = live.calls.get(id);
+    if (!call) {
+      if (tool === undefined || rawInput === undefined) return;
+      call = { id, tool, rawInput, consumed: false, settled: false };
+      live.calls.set(id, call);
+      live.emit({ type: "tool-call", id, tool, input: rawInput });
+    }
+    const status = typeof update.status === "string" ? update.status : undefined;
+    if (call.settled || (status !== "completed" && status !== "failed")) return;
+    call.settled = true;
+    const failure = status === "failed";
+    live.emit({ type: "tool-result", id, tool: call.tool, text: resultText(update, failure), isError: failure });
+  }
+
+  /** The finish of one turn: settle open calls as errors, then report per-turn usage. */
+  private finish(live: Live, usage: LanguageModelV3Usage, response: AcpPromptResult): void {
+    if (live.finished.value) return;
+    live.finished.value = true;
+    for (const call of live.calls.values()) {
+      if (call.settled) continue;
+      call.settled = true;
+      live.emit({
+        type: "tool-result",
+        id: call.id,
+        tool: call.tool,
+        text: "The call ended without a result before the turn finished.",
+        isError: true,
+      });
+    }
+    live.emit({ type: "usage", usage });
+    live.emit({ type: "finish", reason: finishReason(response.stopReason), raw: response.stopReason });
+  }
+
+  /** The finish of a turn that never answered a prompt. */
+  private stopped(live: Live, reason: "cancelled" | "failed", usage: LanguageModelV3Usage): void {
+    if (live.finished.value) return;
+    live.finished.value = true;
+    if (usage !== EMPTY_USAGE) live.emit({ type: "usage", usage });
+    live.emit({ type: "finish", reason: reason === "cancelled" ? "stop" : "other", raw: reason });
+  }
+
+  // --------------------------------------------------------------- permissions
+
+  /**
+   * One ask, relayed to OpenCode's own actions and asserted through the public Effect
+   * entry, with the session's effective agent. Anything unmapped or mismatched is
+   * answered cancelled; a granted request is `allow_once`, a denied one is
+   * `reject_once`, and a plain rejection also stops the step.
+   */
+  private async permission(entry: Entry, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
+    const live = entry.live;
+    if (!live || live.closing.value || live.fenced.value) return { outcome: "cancelled" };
+    const mapping = map({
+      request,
+      acpSessionId: entry.vibeSessionId ?? "",
+      calls: live.calls,
+      location: entry.cwd,
+    });
+    const id = request.toolCall?.toolCallId;
+    const call = id === undefined ? undefined : live.calls.get(id);
+    if (call) call.consumed = true;
+    if (mapping.kind === "refuse") {
+      this.note("permission.refused", { sessionID: entry.sessionID, reason: mapping.reason });
+      return { outcome: "cancelled" };
+    }
+    const asserts: AssertRequest[] = mapping.checks.map((check) => ({
+      sessionID: entry.sessionID,
+      agent: live.agent,
+      action: check.action,
+      resources: [...check.resources],
+      metadata: { provider: "vibe", tool: mapping.tool },
+    }));
+    const outcome = await decide(this.options.assert, asserts, live.fibers);
+    if (outcome === "interrupted" || live.fenced.value) return { outcome: "cancelled" };
+    if (outcome === "rejected") {
+      void this.fence(live, `rejected ${mapping.tool}`);
+    }
+    this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome });
+    const answered = answer(request.options ?? [], outcome);
+    return answered === "cancelled" ? { outcome: "cancelled" } : { outcome: "selected", optionId: answered.optionId };
+  }
+
+  // ------------------------------------------------------------------ fencing
+
+  /** Interrupts and *joins* every outstanding assertion fiber of this turn. */
+  private joinFibers(live: Live): Promise<void> {
+    live.closing.value = true;
+    live.join ??= (async () => {
+      const fibers = [...live.fibers];
+      live.fibers.clear();
+      await Promise.all(fibers.map((fiber) => Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)));
+    })();
+    return live.join;
+  }
+
+  /**
+   * Stops admission, joins the turn's assertion fibers, sends `session/cancel` and
+   * waits for the prompt to settle within a bounded time. The child is kept only when
+   * the prompt settled and the tree holds nothing but `vibe-acp`; otherwise the tree
+   * is retired and the next turn joins that retirement before it respawns (§3.5).
+   */
+  private fence(live: Live, reason: string): Promise<void> {
+    live.stop ??= this.stopping(live, reason);
+    return live.stop;
+  }
+
+  private async stopping(live: Live, reason: string): Promise<void> {
+    live.fenced.value = true;
+    this.note("turn.fenced", { sessionID: live.sessionID, reason });
+    await this.joinFibers(live);
+    const entry = this.entryOf(live);
+    const client = entry?.child;
+    if (!entry || !client) return;
+    if (entry.vibeSessionId !== undefined) client.cancel(entry.vibeSessionId);
+    // A fence during setup has no prompt to settle: the child is retired rather
+    // than waited on, so the session queue cannot stick on a handshake.
+    const settled =
+      live.pending === undefined ? false : await settles(live.pending, this.options.cancelSettleMs ?? CANCEL_SETTLE_MS);
+    // POSIX: unlike the reference's Job Object, we cannot enumerate the child's tree,
+    // so a fence keeps the child only when its prompt settled — the reply to our own
+    // cancel is the strongest health signal we have. An unsettled prompt retires the
+    // tree; the next turn respawns and `session/load`s it (§3.5).
+    this.note("turn.settled", { sessionID: live.sessionID, settled });
+    if (settled) return;
+    this.note("session.retired", {
+      sessionID: entry.sessionID,
+      reason: live.pending === undefined ? "setup" : "unsettled",
+    });
+    await this.retire(entry, "immediate");
+    live.abandon();
+  }
+
+  /** The entry a live turn belongs to, if the registry still holds it. */
+  private entryOf(live: Live): Entry | undefined {
+    const entry = this.entries.get(live.sessionID);
+    return entry?.live === live ? entry : undefined;
+  }
+
+  // --------------------------------------------------------------- retirement
+
+  /** A child that exited on its own is retired like any other: its tree is ended. */
+  private exited(entry: Entry, client: AcpClient): void {
+    if (entry.child !== client) return;
+    this.note("child.exited", { sessionID: entry.sessionID });
+    void this.retire(entry, "immediate");
+  }
+
+  /**
+   * Terminates one child's tree and forgets it, keeping the Vibe session id so the
+   * next turn `session/load`s it. Single-flight.
+   */
+  private retire(entry: Entry, mode: Mode): Promise<void> {
+    const client = entry.child;
+    if (!client) return entry.closing ?? Promise.resolve();
+    entry.child = undefined;
+    entry.options = undefined;
+    entry.pinned = undefined;
+    entry.checkedModel = undefined;
+    entry.baseline = undefined;
+    const closing = this.closing(entry, client, mode);
+    entry.closing = closing;
+    void closing.finally(() => {
+      if (entry.closing === closing) entry.closing = undefined;
+    });
+    return closing;
+  }
+
+  private async closing(entry: Entry, client: AcpClient, mode: Mode): Promise<void> {
+    let note: string;
+    try {
+      if (mode === "immediate") client.terminate();
+      const teardown = await client.close();
+      if (teardown.confirmed) {
+        entry.unconfirmed = undefined;
+        return;
+      }
+      note = teardown.note ?? "the teardown reported no confirmation";
+    } catch {
+      note = "the close call threw";
+    }
+    entry.unconfirmed = { client, note };
+    this.note("teardown.unconfirmed", { sessionID: entry.sessionID, note });
+  }
+
+  /** Retries a retirement that could not be confirmed before anything new starts. */
+  private async reap(entry: Entry): Promise<void> {
+    const pending = entry.unconfirmed;
+    if (!pending) return;
+    const teardown = await pending.client.close().catch(() => undefined);
+    if (teardown?.confirmed === true) {
+      entry.unconfirmed = undefined;
+      this.note("teardown.confirmed", { sessionID: entry.sessionID });
+      return;
+    }
+    throw new Refused(
+      `vibe: the previous Vibe child for this OpenCode session could not be confirmed gone (${pending.note}), so no ` +
+        "replacement is started beside it. Close whatever it left running and retry; the next attempt retries the " +
+        "teardown.",
+    );
+  }
+}
+
+/** How a retirement ends the child: after the stdin grace, or now. */
+type Mode = "graceful" | "immediate";
+
+function option(options: ReadonlyArray<AcpConfigOption>, id: string): AcpConfigOption | undefined {
+  return options.find((candidate) => candidate.id === id);
+}
+
+/** Whether two snapshots hold the same settings, by id and effective value. */
+function sameOptions(left: ReadonlyArray<AcpConfigOption>, right: ReadonlyArray<AcpConfigOption>): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((value) => right.some((other) => other.id === value.id && other.currentValue === value.currentValue));
+}
+
+function contentOf(update: Record<string, unknown>): string | undefined {
+  const content = update.content as { type?: string; text?: string } | undefined;
+  return content?.type === "text" && content.text ? content.text : undefined;
+}
+
+/** Vibe announces the tool name in `_meta.tool_name`. */
+function toolName(update: Record<string, unknown>): string | undefined {
+  const meta = update._meta as { tool_name?: unknown } | undefined;
+  return typeof meta?.tool_name === "string" && meta.tool_name.length > 0 ? meta.tool_name : undefined;
+}
+
+/** The text a terminal update carries: its ACP content blocks, then `rawOutput`. */
+function resultText(update: Record<string, unknown>, failure: boolean): string {
+  const parts = (Array.isArray(update.content) ? update.content : [])
+    .map((block) => (block as { content?: { text?: unknown } }).content?.text)
+    .filter((text): text is string => typeof text === "string");
+  if (typeof update.rawOutput === "string") parts.push(update.rawOutput);
+  if (parts.length === 0) {
+    const output = (update.rawOutput as { output?: unknown } | undefined)?.output;
+    if (typeof output === "string") parts.push(output);
+  }
+  const text = parts.join("\n").trim();
+  if (text.length === 0) return failure ? "The call failed." : "The call completed.";
+  return text.length > 100_000 ? `${text.slice(0, 100_000)}…` : text;
+}
+
+/** A `session/load` failure, named as what the user has to do about it (§3.1). */
+function loadFailure(sessionId: string, error: unknown): Refused {
+  const text = sanitize(error, 400);
+  if (/busy|lease|in use|locked/i.test(text)) {
+    return new Refused(
+      `vibe: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other Vibe client ` +
+        "using this account and session, then retry; a session has one owner at a time.",
+    );
+  }
+  return new Refused(
+    `vibe: the saved Vibe session ${sessionId} could not be reopened (${text}). Its log may have been removed or its ` +
+      "Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session.",
+  );
+}
+
+/**
+ * The codes that mean no handler ran at all (§3.1): JSON-RPC rejects the request before
+ * the method is dispatched. Every other code stays uncertain.
+ */
+const PRE_ADMISSION = new Set([-32600, -32601, -32602]);
+
+/** Whether Vibe refused the request before anything could run (§3.1). */
+function refusedBeforeAdmission(error: unknown): boolean {
+  const code = (error as { readonly code?: unknown } | undefined)?.code;
+  return typeof code === "number" && PRE_ADMISSION.has(code);
+}
+
+/**
+ * Whether Vibe refused the prompt because it still believes a turn is running — the
+ * turn a crashed child cut off (§3.1).
+ */
+function turnStillRunning(error: unknown): boolean {
+  const message = (error as { readonly message?: unknown } | undefined)?.message;
+  return typeof message === "string" && /a turn is already running/i.test(message);
+}
+
+/** Whether a path is an existing directory; the session cwd must be one. */
+function isDirectory(path: string): boolean {
+  try {
+    return isAbsolute(path) && statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `promise` settles within `ms`, so a cancel can be bounded. */
+function settles(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return Promise.race([
+    promise.then(
+      () => true,
+      () => true,
+    ),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
+  ]);
+}
