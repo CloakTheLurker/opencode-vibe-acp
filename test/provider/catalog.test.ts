@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { discover, DiscoveryRefused } from "../../src/provider/catalog.ts";
+import type { Limits } from "../../src/provider/limits.ts";
+
+const here = new URL(".", import.meta.url);
+const FAKE_AGENT = new URL("../fake/provider-agent.mjs", here).pathname;
+const scratch = mkdtempSync(join(tmpdir(), "vibe-catalog-"));
+
+const MODELS = [
+  { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash", thinking: ["off", "low", "high", "max"] },
+  { id: "zai-glm-5-3-flash", name: "GLM 5.3 Flash", thinking: ["low", "high", "max"] },
+];
+
+test.after(() => {
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+/** One scripted fake agent as a real child: its launch args, state dir and wire log. */
+function fixture(script: unknown): { args: string[]; stateDir: string } {
+  const stateDir = mkdtempSync(join(scratch, "run-"));
+  const scriptPath = join(stateDir, "script.json");
+  const logPath = join(stateDir, "fake.jsonl");
+  writeFileSync(scriptPath, JSON.stringify(script), "utf8");
+  writeFileSync(logPath, "", "utf8");
+  return { stateDir, args: [FAKE_AGENT, scriptPath, logPath, stateDir] };
+}
+
+function log(stateDir: string): Array<Record<string, unknown>> {
+  return readFileSync(join(stateDir, "fake.jsonl"), "utf8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+test("discovery: it reports the ids, names and thinking levels Vibe advertises", async () => {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] });
+  const { models: catalog, image } = await discover({ command: process.execPath, args: f.args, env: process.env });
+  assert.deepEqual(catalog.map((m) => m.id), MODELS.map((m) => m.id));
+  assert.equal(catalog[0]!.name, "DeepSeek V4.1 Flash");
+  assert.equal(catalog[1]!.name, "GLM 5.3 Flash");
+  assert.deepEqual(catalog[0]!.thinking, ["off", "low", "high", "max"]);
+  assert.deepEqual(catalog[1]!.thinking, ["low", "high", "max"]);
+  // The ids are never hardcoded: they came from the fake's advertisement.
+  assert.ok(!catalog.some((m) => m.id === "test-model"));
+  // No runtime image by default: a text-only `initialize`.
+  assert.equal(image, false);
+});
+
+test("discovery: a model's window and vision come from the catalogue, and nothing is invented", async () => {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] });
+  const limits: Limits = {
+    context: (id) => (id === "zai-glm-5-3-flash" ? 1_048_576 : undefined),
+    vision: (id) => (id === "zai-glm-5-3-flash" ? true : undefined),
+  };
+  const { models: catalog } = await discover({ command: process.execPath, args: f.args, env: process.env, limits });
+  const glm = catalog.find((m) => m.id === "zai-glm-5-3-flash")!;
+  assert.equal(glm.context, 1_048_576);
+  assert.equal(glm.vision, true);
+  // ACP publishes no window: a model the catalogue does not establish carries no
+  // `context` at all — the provider default is OpenCode's decision, not this one.
+  const deepseek = catalog.find((m) => m.id === "deepseek-v4-1-flash-1017")!;
+  assert.equal(deepseek.context, undefined);
+  assert.equal("context" in deepseek, false);
+  assert.equal(deepseek.vision, undefined);
+  assert.equal("vision" in deepseek, false);
+});
+
+test("discovery: it reports what the runtime accepts in a prompt", async () => {
+  const plain = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] });
+  assert.equal((await discover({ command: process.execPath, args: plain.args, env: process.env })).image, false);
+
+  const vision = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], imageCapability: true });
+  assert.equal((await discover({ command: process.execPath, args: vision.args, env: process.env })).image, true);
+});
+
+test("discovery: no prompt is ever sent", async () => {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] });
+  await discover({ command: process.execPath, args: f.args, env: process.env });
+  assert.equal(log(f.stateDir).filter((entry) => entry.method === "session/prompt").length, 0);
+});
+
+test("discovery: the first advertisement predating the catalog is loaded with one write", async () => {
+  // initialModels lists only the first model: the remote catalog is not loaded
+  // until the first `model` write, which then reveals both.
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] });
+  await discover({ command: process.execPath, args: f.args, env: process.env });
+  // The wire log shows the model writes: the load write (models[0]) plus one per
+  // additional model (the second), which is the whole catalogue traversal.
+  const writes = log(f.stateDir).filter((entry) => entry.ev === "config" && entry.configId === "model");
+  assert.equal(writes.length, 2);
+});
+
+test("discovery: an agent that advertises no models yields an empty catalogue, not a failure", async () => {
+  const f = fixture({ models: [], initialModels: [] });
+  const { models: catalog } = await discover({ command: process.execPath, args: f.args, env: process.env });
+  assert.deepEqual(catalog, []);
+});
+
+test("discovery: an incompatible agent version refuses before any session", async () => {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], version: "3.2.0" });
+  await assert.rejects(
+    discover({ command: process.execPath, args: f.args, env: process.env }),
+    (err: Error) => err instanceof DiscoveryRefused && /3\.2\.0/.test(err.message),
+  );
+  // The version gate fires after `initialize`, before any session is opened.
+  assert.equal(log(f.stateDir).filter((entry) => entry.method === "session/new").length, 0);
+});
+
+test("discovery: an already-aborted discovery does not run", async () => {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] });
+  const error = await discover({
+    command: process.execPath,
+    args: f.args,
+    env: process.env,
+    signal: AbortSignal.abort(),
+  })
+    .then(() => undefined)
+    .catch((cause: unknown) => cause);
+  assert.ok(error instanceof DiscoveryRefused && /stopped/.test(error.message));
+  assert.equal(log(f.stateDir).filter((entry) => entry.method === "initialize").length, 0);
+});

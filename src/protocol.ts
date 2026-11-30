@@ -17,6 +17,7 @@ export const PROTOCOL_VERSION = 1;
 export const AGENT_METHODS = {
   initialize: "initialize",
   newSession: "session/new",
+  loadSession: "session/load",
   setConfigOption: "session/set_config_option",
   prompt: "session/prompt",
   cancel: "session/cancel",
@@ -144,6 +145,15 @@ export interface AcpUsage {
   totalTokens: number;
   cachedReadTokens?: number;
 }
+
+/**
+ * One content block of `session/prompt`. Vibe 3.1.x takes text and inline
+ * base64 images; the media type is canonical lowercase and the data is
+ * base64 without the `data:` prefix.
+ */
+export type AcpPromptBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
 
 export interface AcpPromptResult {
   stopReason: string;

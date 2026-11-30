@@ -6,6 +6,7 @@ import {
   type AcpInitializeResult,
   type AcpPermissionOutcome,
   type AcpPermissionRequest,
+  type AcpPromptBlock,
   type AcpPromptResult,
   type AcpSessionNewResult,
   type AcpSessionUpdate,
@@ -346,18 +347,46 @@ export class AcpClient {
   }
 
   /**
+   * Open a Vibe session and resume its history: the agent replays the saved
+   * conversation as `session/update` notifications and answers with its
+   * `configOptions` once the replay is done. Long: a big history streams in
+   * full, so the default budget is generous and callers may raise it.
+   */
+  async loadSession(
+    sessionId: string,
+    cwd: string,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<AcpSessionNewResult> {
+    return this.request<AcpSessionNewResult>(
+      AGENT_METHODS.loadSession,
+      { sessionId, cwd, mcpServers: [] },
+      { ...options, timeoutMs: options.timeoutMs ?? 120_000 },
+    );
+  }
+
+  /**
    * Send one prompt and wait for the turn to finish. An abort sends
    * `session/cancel` and gives the agent `abortGraceMs` to stop cleanly; if it
    * answers with `stopReason: cancelled` the caller sees a normal result.
+   * The block array is the provider surface: text plus, when the runtime and
+   * the model both accept images, inline base64 image blocks.
    */
   async prompt(
     sessionId: string,
     text: string,
     options: { signal?: AbortSignal; timeoutMs?: number; silenceMs?: number } = {},
   ): Promise<AcpPromptResult> {
+    return this.promptBlocks(sessionId, [{ type: "text", text }], options);
+  }
+
+  async promptBlocks(
+    sessionId: string,
+    blocks: AcpPromptBlock[],
+    options: { signal?: AbortSignal; timeoutMs?: number; silenceMs?: number } = {},
+  ): Promise<AcpPromptResult> {
     return this.request<AcpPromptResult>(
       AGENT_METHODS.prompt,
-      { sessionId, prompt: [{ type: "text", text }] },
+      { sessionId, prompt: blocks },
       {
         signal: options.signal,
         timeoutMs: options.timeoutMs,

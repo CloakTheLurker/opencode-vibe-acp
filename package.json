@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit --pretty false",
-    "test": "node --test test/*.test.ts",
+    "test": "node --test test/*.test.ts test/provider/*.test.ts",
     "test:live": "node test/live-smoke.ts"
   },
   "engines": {
