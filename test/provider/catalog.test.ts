@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { discover, DiscoveryRefused } from "../../src/provider/catalog.ts";
+import { discover, DiscoveryRefused, type CatalogModel, type Discovery } from "../../src/provider/catalog.ts";
 import type { Limits } from "../../src/provider/limits.ts";
+import { catalogUpdate } from "../../index.ts";
+import { CATALOG_VERSION } from "../../src/provider/config.ts";
 
 const here = new URL(".", import.meta.url);
 const FAKE_AGENT = new URL("../fake/provider-agent.mjs", here).pathname;
@@ -123,4 +125,45 @@ test("discovery: an already-aborted discovery does not run", async () => {
     .catch((cause: unknown) => cause);
   assert.ok(error instanceof DiscoveryRefused && /stopped/.test(error.message));
   assert.equal(log(f.stateDir).filter((entry) => entry.method === "initialize").length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// The cache decision (catalogUpdate): the refresh's publish logic, in
+// isolation. The refresh spawns a discovery child, so it is not unit-testable
+// end to end — this exercises the pure decision it runs over the result.
+// ---------------------------------------------------------------------------
+
+test("catalogUpdate: an unchanged discovery refreshes the timestamp but does not reload", () => {
+  const models: CatalogModel[] = [
+    { id: "m-1", name: "Model 1", thinking: ["off", "high"] },
+    { id: "m-2", name: "Model 2", thinking: ["off", "low", "high"] },
+  ];
+  const current = { models, image: true };
+  // The regression this guards: an unchanged discovery used to return early and
+  // skip the `fetched` write, so a past-TTL cache whose content never changes
+  // re-discovered on every activation, forever. Now it always rewrites the
+  // cache with a fresh `fetched` (the argument) — reload stays false.
+  const first = catalogUpdate({ models, image: true }, current, 1_000, CATALOG_VERSION);
+  assert.ok(first, "an unchanged discovery still publishes the cache");
+  assert.equal(first.entry.fetched, 1_000, "fetched is the fresh timestamp, not the stale one");
+  assert.equal(first.reload, false, "unchanged content does not republish the provider");
+  // A second, later refresh on the SAME content still refreshes the timestamp.
+  const second = catalogUpdate({ models: [...models], image: true }, first.entry, 2_000, CATALOG_VERSION)!;
+  assert.equal(second.entry.fetched, 2_000, "a later unchanged discovery refreshes again");
+  assert.equal(second.reload, false);
+});
+
+test("catalogUpdate: a changed discovery reloads, an image-only change reloads too", () => {
+  const models: CatalogModel[] = [{ id: "m-1", name: "Model 1", thinking: ["off"] }];
+  const other: CatalogModel[] = [{ id: "m-2", name: "Model 2", thinking: ["off"] }];
+  assert.equal(catalogUpdate({ models: other, image: false }, { models, image: false }, 1)!.reload, true, "content change reloads");
+  // An image-capability flip is a content change, even with identical models.
+  assert.equal(catalogUpdate({ models, image: true }, { models, image: false }, 1)!.reload, true, "image change reloads");
+  assert.equal(catalogUpdate({ models, image: false }, { models, image: false }, 1)!.reload, false);
+});
+
+test("catalogUpdate: an empty discovery publishes nothing", () => {
+  const models: CatalogModel[] = [{ id: "m-1", name: "Model 1", thinking: ["off"] }];
+  assert.equal(catalogUpdate({ models: [], image: false }, { models, image: false }, 1), undefined, "empty is not a catalogue");
+  assert.equal(catalogUpdate({ models: [], image: false }, { models: [], image: false }, 1), undefined, "empty refresh publishes nothing either");
 });
