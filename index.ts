@@ -19,7 +19,7 @@
 
 import { randomUUID } from "node:crypto";
 import { Model, Plugin, Provider } from "@opencode/plugin/effect";
-import { Cause, Effect, Exit, Fiber, Option, Stream } from "effect";
+import { Cause, Effect, Exit, Fiber, Option, Schedule, Stream } from "effect";
 
 import {
   AGENT_HEADER,
@@ -27,6 +27,8 @@ import {
   CATALOG_VERSION,
   DEFAULT_APPROVAL_MODE,
   KIND_HEADER,
+  LOGIN_METHOD_ID,
+  LOGIN_METHOD_LABEL,
   PACKAGE_NAME,
   PLUGIN_ID,
   PROVIDER_ID,
@@ -34,6 +36,7 @@ import {
   PROVIDER_PACKAGE,
   ROUTE_HEADER,
   STORAGE_CATALOG,
+  STORAGE_CONNECTED,
 } from "./src/provider/config.ts";
 import { Sessions, type DirectorySource, type SessionStore } from "./src/provider/sessions.ts";
 import { discover, strongest, type CatalogModel, type Discovery } from "./src/provider/catalog.ts";
@@ -142,6 +145,26 @@ export default Plugin.define({
         });
       });
 
+      // The provider's integration: Vibe signs in through its own store, never
+      // through a key OpenCode holds, so the one method is an external sign-in.
+      // Without it, clients offer a generic API-key form for the provider and
+      // treat it as unconnected (OpenChamber then hides its model list).
+      yield* ctx.integration.transform((editor) => {
+        editor.update(PROVIDER_ID, (integration) => {
+          integration.name = PROVIDER_NAME;
+        });
+        editor.method.update({
+          integrationID: PROVIDER_ID,
+          method: { id: LOGIN_METHOD_ID, type: "external", label: LOGIN_METHOD_LABEL },
+        });
+      });
+
+      // An integration with no connection makes the provider inactive. The Vibe
+      // login is connected once, on the first activation that finds none; a
+      // connection the user removes afterwards stays removed (the flag), and the
+      // method above connects it again.
+      yield* Effect.forkScoped(connectOnce(ctx));
+
       yield* ctx.aisdk.hook(
         "sdk",
         (event) => {
@@ -221,6 +244,52 @@ export default Plugin.define({
 });
 
 // --------------------------------------------------------------------------- provider
+
+/** Process-wide: one server activates the plugin once per directory, and every one would race. */
+const CONNECTING = Symbol.for("opencode-vibe-acp.connect-once");
+
+/**
+ * Connects the Vibe login the first time the plugin runs. The integration's
+ * method is registered by a transform that the host applies after setup, so the
+ * lookup is retried for a few seconds; nothing is recorded until it succeeds, so a
+ * failed attempt is retried on the next activation.
+ *
+ * Every activation of one server (one per directory, and again on each reload)
+ * would otherwise race to connect: one attempt per process, and a random start
+ * delay so two servers starting together do not both find no connection. The host
+ * lets a plugin create a connection but not remove one, so a duplicate could only
+ * be removed by hand.
+ */
+export function connectOnce(ctx: Plugin.Context): Effect.Effect<void> {
+  const integrationID = PROVIDER_ID as never;
+  const shared = globalThis as { [CONNECTING]?: boolean };
+  const attempt = Effect.gen(function* () {
+    if ((yield* ctx.storage.get(STORAGE_CONNECTED)) === true) return;
+    const info = yield* ctx.integration.get({ integrationID });
+    if (!info.data.methods.some((method) => "id" in method && method.id === LOGIN_METHOD_ID)) {
+      return yield* Effect.fail(new Error("vibe: the login method is not registered yet"));
+    }
+    if (info.data.connections.length === 0) {
+      yield* ctx.integration.connect.external({ integrationID, methodID: LOGIN_METHOD_ID as never, label: "Vibe login" });
+    }
+    yield* ctx.storage.set(STORAGE_CONNECTED, true as never);
+  });
+  return Effect.suspend(() => {
+    if (shared[CONNECTING]) return Effect.void;
+    shared[CONNECTING] = true;
+    return Effect.sleep(`${Math.floor(Math.random() * 2_000)} millis`).pipe(
+      Effect.andThen(attempt),
+      Effect.retry({ times: 10, schedule: Schedule.spaced("500 millis") }),
+      // A failed attempt (or one cut short by a reload) lets the next activation try.
+      Effect.onExit((exit) =>
+        Effect.sync(() => {
+          if (!Exit.isSuccess(exit)) shared[CONNECTING] = false;
+        }),
+      ),
+      Effect.catchCause(() => Effect.void),
+    );
+  });
+}
 
 /**
  * The `model.request` handoff (ARCHITECTURE §3.3): the request kind, so a title,
