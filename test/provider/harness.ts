@@ -15,7 +15,7 @@ import { join } from "node:path";
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { Effect } from "effect";
 
-import { Sessions, type DirectorySource, type RunInput, type SessionStore } from "../../src/provider/sessions.ts";
+import { Sessions, type Bridge, type DirectorySource, type RunInput, type SessionStore } from "../../src/provider/sessions.ts";
 import type { Assert, AssertRequest } from "../../src/provider/permission.ts";
 import { make as converter, type TurnEvent } from "../../src/provider/convert.ts";
 import type { SessionKind } from "../../src/provider/config.ts";
@@ -109,6 +109,8 @@ export interface HarnessOptions {
   readonly holdChildExit?: (release: () => void) => void;
   /** The child's default control-request deadline. */
   readonly requestTimeoutMs?: number;
+  /** OpenCode's own tools for Vibe. */
+  readonly bridge?: Bridge;
 }
 
 export interface Harness {
@@ -170,6 +172,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       ...(options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: options.requestTimeoutMs }),
     },
     store: storage,
+    ...(options.bridge === undefined ? {} : { bridge: options.bridge }),
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
     limits,

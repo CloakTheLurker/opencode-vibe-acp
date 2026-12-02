@@ -60,6 +60,8 @@
 //   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
 //   { "failPrompt": "message", "failCode": -32603 }  // answer the in-flight prompt with
 //                                  // an error carrying that code (default -32000)
+//   { "mcpCall": { "id": "c1", "tool": "zotero_search", "input": { ... }, "ask": false } }
+//                                  // a call to the session's MCP server, as Vibe makes it
 //   { "spawnDescendant": "pid-file" }  // start a grandchild that outlives this one
 //   { "exit": 1 }                   // die now, as a crashed runtime does
 //   { "afterMs": 20 } | { "stop": "cancelled" }
@@ -94,6 +96,8 @@ let currentModel = script.currentModel ?? models[0]?.id;
 let currentThinking = script.currentThinking ?? models.find((m) => m.id === currentModel)?.thinking?.[0];
 let currentMode = "accept-edits";
 let catalogLoaded = false;
+/** The MCP servers the current session was opened with (Vibe's `HttpMcpServer`s). */
+let mcpServers = [];
 let cancelled = false;
 /** Sessions that wrote their own model or level, as Vibe scopes them per session. */
 const wroteModel = new Set();
@@ -307,6 +311,64 @@ async function runSteps(steps, sessionId, promptId) {
       );
       continue;
     }
+    if (step.mcpCall) {
+      // Vibe's own MCP client against the server the session was opened with: the
+      // call is announced (with its arguments), asked about unless the mode skips
+      // asks, then sent as `tools/call` — which carries no ACP call id.
+      const call = step.mcpCall;
+      const name = `mcp_${call.server ?? "opencode"}.${call.tool}`;
+      update(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: call.id,
+          title: name,
+          kind: "other",
+          status: "in_progress",
+          rawInput: call.input ?? {},
+          _meta: { tool_name: name, effect_kind: "tool" },
+        },
+        sessionId,
+      );
+      if (call.ask !== false) {
+        const answer = await ask({ id: call.id }, sessionId);
+        const chosen = answer?.outcome?.optionId;
+        if (chosen !== "allow_once") {
+          update({ sessionUpdate: "tool_call_update", toolCallId: call.id, status: "failed", rawOutput: "denied" }, sessionId);
+          continue;
+        }
+      }
+      let result;
+      try {
+        const server = mcpServers[0];
+        const response = await fetch(call.url ?? server.url, {
+          method: "POST",
+          headers: Object.fromEntries([
+            ["content-type", "application/json"],
+            ...(call.headers ?? server.headers ?? []).map((h) => [h.name, h.value]),
+          ]),
+          body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: call.tool, arguments: call.args ?? call.input ?? {} } }),
+        });
+        result = response.status === 200 ? (await response.json()).result : { status: response.status };
+      } catch (error) {
+        result = { error: String(error) };
+      }
+      log({ ev: "mcp-result", id: call.id, result });
+      const text = result?.content?.[0]?.text ?? JSON.stringify(result);
+      update(
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: call.id,
+          status: result?.isError === false ? "completed" : "failed",
+          content: [
+            { type: "content", content: { type: "text", text } },
+            { type: "content", content: { type: "text", text: name } },
+          ],
+          _meta: { tool_name: name, effect_kind: "tool" },
+        },
+        sessionId,
+      );
+      continue;
+    }
     if (step.profile) {
       const change = step.profile;
       if (change.model !== undefined) {
@@ -429,8 +491,10 @@ async function ask(permission, sessionId) {
   try {
     const answer = await requestClient("session/request_permission", params);
     log({ ev: "permission-answer", id: permission.id, answer });
+    return answer;
   } catch (error) {
     log({ ev: "permission-error", id: permission.id, error: String(error) });
+    return undefined;
   }
 }
 
@@ -481,6 +545,7 @@ async function handle(line) {
       cancelled = false;
       const sessionId = nextSessionId();
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId });
+      mcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
       // A new session starts on Vibe's own default mode, not on this provider's.
       currentMode = "accept-edits";
       update({ sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 0, completionTokens: 0 } }, sessionId);
@@ -490,7 +555,8 @@ async function handle(line) {
     case "session/load": {
       cancelled = false;
       const sessionId = String(params.sessionId);
-      log({ ev: "recv", method, cwd: params.cwd, sessionId });
+      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId });
+      mcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
       if (script.load?.error) {
         send({ id, error: { code: -32000, message: script.load.error } });
         return;

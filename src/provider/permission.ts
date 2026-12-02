@@ -59,6 +59,11 @@ export interface MapInput {
   calls: ReadonlyMap<string, AnnouncedCall>;
   /** The session directory: the resource base for a relative path. */
   location: string;
+  /**
+   * The check for a call to one of OpenCode's own tools that the tool bridge offers
+   * Vibe: the tool's permission action over its id. `undefined` for any other tool.
+   */
+  bridged?: (tool: string) => Check | undefined;
 }
 
 export type Mapping =
@@ -156,6 +161,10 @@ export function map(input: MapInput): Mapping {
   // every tool, native or relayed (§4.2).
   const globs = outsideGlobs(input.request);
   if (known === undefined) {
+    // One of OpenCode's own tools, through the bridge: its own action, as the host
+    // would check it, after any outside-directory check Vibe announced.
+    const bridged = input.bridged?.(tool);
+    if (bridged !== undefined) return { kind: "assert", tool, checks: [...external(globs), bridged] };
     // Not one of OpenCode's native actions: relayed whole, never dropped.
     return { kind: "assert", tool, checks: [...external(globs), { action: "vibe", resources: [tool] }] };
   }

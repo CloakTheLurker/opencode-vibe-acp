@@ -38,7 +38,9 @@ import {
   STORAGE_CATALOG,
   STORAGE_CONNECTED,
 } from "./src/provider/config.ts";
-import { Sessions, type DirectorySource, type SessionStore } from "./src/provider/sessions.ts";
+import { Sessions, type Bridge, type DirectorySource, type SessionStore } from "./src/provider/sessions.ts";
+import { McpServer } from "./src/provider/mcp-server.ts";
+import { offer, type HostTool } from "./src/provider/tool-bridge.ts";
 import { discover, strongest, type CatalogModel, type Discovery } from "./src/provider/catalog.ts";
 import { readLimits } from "./src/provider/limits.ts";
 import { locate } from "./src/provider/locate.ts";
@@ -102,7 +104,31 @@ export default Plugin.define({
       // This activation's identity. It is what the `model.request` hook writes, so
       // a cached language model resolves this runtime and never a disposed one.
       const generation = randomUUID();
+      // OpenCode's own tools for Vibe, over a loopback MCP server (tool-bridge.ts).
+      const mcp = new McpServer();
+      const calls = new CallMessages();
+      const bridge: Bridge = {
+        open: (handler) => mcp.open(handler),
+        close: (token) => mcp.close(token),
+        tools: async () => offer((await Effect.runPromise(ctx.tool.list())) as unknown as ReadonlyArray<HostTool>),
+        messageOf: (sessionID, callID, timeoutMs) => calls.wait(sessionID, callID, timeoutMs),
+      };
+      yield* Effect.addFinalizer(() => Effect.promise(() => mcp.dispose()));
+      yield* Effect.forkScoped(
+        ctx.event.subscribe({ types: ["session.tool.called"] } as never).pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              const data = (event as { data?: { sessionID?: unknown; assistantMessageID?: unknown; id?: unknown } }).data;
+              if (typeof data?.sessionID !== "string" || typeof data.id !== "string") return;
+              if (typeof data.assistantMessageID !== "string") return;
+              calls.record(data.sessionID, data.id, data.assistantMessageID);
+            }),
+          ),
+          Effect.catchCause(() => Effect.void),
+        ),
+      );
       const sessions = new Sessions({
+        bridge,
         launcher: { binary, ...(args ? { args } : {}), env },
         store,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
@@ -244,6 +270,56 @@ export default Plugin.define({
 });
 
 // --------------------------------------------------------------------------- provider
+
+/**
+ * The assistant message each tool call was recorded under, from the host's
+ * `session.tool.called` events, for the tool bridge: a bridged tool runs with the
+ * message its call belongs to. Bounded: only recent calls are ever looked up.
+ */
+export class CallMessages {
+  private readonly known = new Map<string, string>();
+  private readonly waiting = new Map<string, Set<(messageID: string) => void>>();
+
+  private readonly limit: number;
+
+  constructor(limit = 1_000) {
+    this.limit = limit;
+  }
+
+  record(sessionID: string, callID: string, messageID: string): void {
+    const key = `${sessionID}\u0000${callID}`;
+    this.known.delete(key);
+    this.known.set(key, messageID);
+    while (this.known.size > this.limit) {
+      const oldest = this.known.keys().next().value;
+      if (oldest === undefined) break;
+      this.known.delete(oldest);
+    }
+    const waiters = this.waiting.get(key);
+    if (!waiters) return;
+    this.waiting.delete(key);
+    for (const resolve of waiters) resolve(messageID);
+  }
+
+  wait(sessionID: string, callID: string, timeoutMs: number): Promise<string | undefined> {
+    const key = `${sessionID}\u0000${callID}`;
+    const known = this.known.get(key);
+    if (known !== undefined) return Promise.resolve(known);
+    return new Promise((resolve) => {
+      const waiters = this.waiting.get(key) ?? new Set();
+      const done = (messageID: string | undefined) => {
+        clearTimeout(timer);
+        waiters.delete(settle);
+        if (waiters.size === 0 && this.waiting.get(key) === waiters) this.waiting.delete(key);
+        resolve(messageID);
+      };
+      const settle = (messageID: string) => done(messageID);
+      const timer = setTimeout(() => done(undefined), timeoutMs);
+      waiters.add(settle);
+      this.waiting.set(key, waiters);
+    });
+  }
+}
 
 /** Process-wide: one server activates the plugin once per directory, and every one would race. */
 const CONNECTING = Symbol.for("opencode-vibe-acp.connect-once");
