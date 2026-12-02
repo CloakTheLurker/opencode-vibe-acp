@@ -114,6 +114,13 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
   input.signal?.addEventListener("abort", onAbort, { once: true });
 
   let failure: unknown;
+  // What the user's Vibe was set to before the walk below. A `model` write in
+  // Vibe 3.1.x persists to ~/.vibe/config.toml, so walking the catalogue would
+  // otherwise leave the user's default pinned to whichever model came last.
+  let restore: Selection | undefined;
+  // Set before the first `model` write is sent: once it is, the user's config
+  // may already have changed, whatever the reply was.
+  let wrote = false;
   try {
     if (input.signal?.aborted) throw new DiscoveryRefused("vibe: discovery was stopped");
     const init = await client.initialize(CLIENT_INFO, { signal: input.signal, timeoutMs: DISCOVERY_TIMEOUT_MS });
@@ -125,15 +132,20 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
     }
     const opened = await client.newSession(cwd, { signal: input.signal, timeoutMs: DISCOVERY_TIMEOUT_MS });
     let options = opened.configOptions ?? [];
+    const original = currentModel(options);
+    if (original !== undefined) {
+      restore = { sessionId: opened.sessionId, model: original, thinking: currentValue(options, "thinking") };
+    }
     let models = selectValues(options, "model");
     // The first advertisement can predate the remote catalog; one write loads it.
-    const loaded =
-      models.length === 0
-        ? undefined
-        : await client.setConfigOption(opened.sessionId, "model", models[0]!, {
-            signal: input.signal,
-            timeoutMs: DISCOVERY_TIMEOUT_MS,
-          });
+    let loaded: AcpConfigOption[] | null | undefined;
+    if (models.length > 0) {
+      wrote = true;
+      loaded = await client.setConfigOption(opened.sessionId, "model", models[0]!, {
+        signal: input.signal,
+        timeoutMs: DISCOVERY_TIMEOUT_MS,
+      });
+    }
     if (loaded) {
       options = loaded;
       const refreshed = selectValues(options, "model");
@@ -144,6 +156,7 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
     let current = options;
     for (const id of models) {
       if (id !== currentModel(current)) {
+        wrote = true;
         const response = await client.setConfigOption(opened.sessionId, "model", id, {
           signal: input.signal,
           timeoutMs: DISCOVERY_TIMEOUT_MS,
@@ -168,10 +181,51 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
     failure = error;
     throw error;
   } finally {
+    // Also after a failed walk: a write may have landed before the failure. Not
+    // after an abort, which is tearing the child down already.
+    if (restore && wrote && !input.signal?.aborted && !client.isExited) {
+      await restoreSelection(client, restore, input.signal);
+    }
     input.signal?.removeEventListener("abort", onAbort);
     await rmDirQuiet(cwd);
     const cleanup = await teardown(client, input.teardownMs ?? DEFAULT_TEARDOWN_MS);
     if (cleanup) throw failure ?? cleanup;
+  }
+}
+
+/** The model and thinking level the discovery session opened with. */
+interface Selection {
+  sessionId: string;
+  model: string;
+  thinking: string | undefined;
+}
+
+function currentValue(options: readonly AcpConfigOption[], id: string): string | undefined {
+  const value = option(options, id)?.currentValue;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Put the user's model, and then their thinking level, back the way discovery
+ * found them. Best-effort: the catalogue is valid either way, and withholding it
+ * would only make the next activation walk (and write) again. The thinking level
+ * is written only when the model's restore left it different from what it was,
+ * and only when the model still offers it, so a restore never writes a value the
+ * user did not have.
+ */
+async function restoreSelection(client: AcpClient, selection: Selection, signal: AbortSignal | undefined): Promise<void> {
+  try {
+    const after = await client.setConfigOption(selection.sessionId, "model", selection.model, {
+      signal,
+      timeoutMs: DISCOVERY_TIMEOUT_MS,
+    });
+    const thinking = selection.thinking;
+    if (!after || thinking === undefined) return;
+    if (currentValue(after, "thinking") === thinking) return;
+    if (!selectValues(after, "thinking").includes(thinking)) return;
+    await client.setConfigOption(selection.sessionId, "thinking", thinking, { signal, timeoutMs: DISCOVERY_TIMEOUT_MS });
+  } catch {
+    // Best-effort, see above.
   }
 }
 

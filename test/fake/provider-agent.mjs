@@ -34,6 +34,9 @@
 //                                      // the window where no acceptance evidence exists
 //     "load": { "error": "...", "replay": [ step, ... ], "usageAfterReply": true },
 //     "rejectMode": true,              // answer a mode write with an error
+//     "rejectModel": "m2",             // answer a write of this model with an error
+//     "currentModel": "m2",            // the model the user's config selects at start
+//     "currentThinking": "high",       // the level the user's config selects at start
 //     "stickyMode": true,              // log a mode write but keep the old value
 //     "omitConfigOptions": true,       // answer a config write with no configOptions
 //     "imageCapability": true,         // advertise promptCapabilities.image on initialize
@@ -87,8 +90,8 @@ writeFileSync(join(stateDir, "child-env.json"), JSON.stringify(env), "utf8");
 const models = script.models === undefined
   ? [{ id: "test-model", name: "Test Model", thinking: ["low", "high"] }]
   : [...script.models];
-let currentModel = models[0]?.id;
-let currentThinking = models[0]?.thinking?.[0];
+let currentModel = script.currentModel ?? models[0]?.id;
+let currentThinking = script.currentThinking ?? models.find((m) => m.id === currentModel)?.thinking?.[0];
 let currentMode = "accept-edits";
 let catalogLoaded = false;
 let cancelled = false;
@@ -530,6 +533,10 @@ async function handle(line) {
       const value = String(params.value);
       const sessionId = String(params.sessionId);
       log({ ev: "config", configId, value });
+      if (configId === "model" && script.rejectModel === value) {
+        send({ id, error: { code: -32602, message: "invalid model" } });
+        return;
+      }
       if (configId === "model") {
         catalogLoaded = true;
         currentModel = value;

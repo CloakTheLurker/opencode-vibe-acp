@@ -92,9 +92,75 @@ test("discovery: the first advertisement predating the catalog is loaded with on
   const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] });
   await discover({ command: process.execPath, args: f.args, env: process.env });
   // The wire log shows the model writes: the load write (models[0]) plus one per
-  // additional model (the second), which is the whole catalogue traversal.
+  // additional model (the second), which is the whole catalogue traversal, and
+  // then the restore of the model the session opened with.
   const writes = log(f.stateDir).filter((entry) => entry.ev === "config" && entry.configId === "model");
-  assert.equal(writes.length, 2);
+  assert.deepEqual(
+    writes.map((entry) => entry.value),
+    [MODELS[0]!.id, MODELS[1]!.id, MODELS[0]!.id],
+  );
+});
+
+/** The model and level the fake ends on: the last write of each, else the start. */
+function finalSelection(stateDir: string, start: { model: string; thinking: string }) {
+  const writes = log(stateDir).filter((entry) => entry.ev === "config");
+  let { model, thinking } = start;
+  for (const entry of writes) {
+    if (entry.configId === "model") model = String(entry.value);
+    if (entry.configId === "thinking") thinking = String(entry.value);
+  }
+  return { model, thinking, writes };
+}
+
+test("discovery: the user's model and thinking level are put back after the walk", async () => {
+  // A model write persists to ~/.vibe/config.toml in Vibe 3.1.x, so the walk must
+  // not leave the user's default on whichever model the catalogue listed last.
+  // GLM's first level is `low`; the user had `high`, which a model write resets.
+  const f = fixture({
+    models: MODELS,
+    initialModels: [MODELS[0]!.id],
+    currentModel: MODELS[1]!.id,
+    currentThinking: "high",
+  });
+  const { models: catalog } = await discover({ command: process.execPath, args: f.args, env: process.env });
+  assert.equal(catalog.length, 2);
+  const { model, thinking, writes } = finalSelection(f.stateDir, { model: MODELS[1]!.id, thinking: "high" });
+  assert.equal(model, MODELS[1]!.id);
+  assert.equal(thinking, "high");
+  // The level is written once, last, and only because the model write reset it.
+  assert.equal(writes.at(-1)?.configId, "thinking");
+  assert.equal(writes.at(-1)?.value, "high");
+  assert.equal(writes.filter((entry) => entry.configId === "thinking").length, 1);
+});
+
+test("discovery: a level the model write already left in place is not written", async () => {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] });
+  await discover({ command: process.execPath, args: f.args, env: process.env });
+  const { model, thinking, writes } = finalSelection(f.stateDir, { model: MODELS[0]!.id, thinking: "off" });
+  assert.equal(model, MODELS[0]!.id);
+  assert.equal(thinking, "off");
+  assert.equal(writes.filter((entry) => entry.configId === "thinking").length, 0);
+});
+
+test("discovery: a walk that fails part-way still puts the user's model back", async () => {
+  const f = fixture({
+    models: MODELS,
+    initialModels: [MODELS[0]!.id],
+    currentModel: MODELS[0]!.id,
+    rejectModel: MODELS[1]!.id,
+  });
+  await assert.rejects(discover({ command: process.execPath, args: f.args, env: process.env }));
+  const writes = log(f.stateDir).filter((entry) => entry.ev === "config" && entry.configId === "model");
+  assert.deepEqual(
+    writes.map((entry) => entry.value),
+    [MODELS[0]!.id, MODELS[1]!.id, MODELS[0]!.id],
+  );
+});
+
+test("discovery: an agent with no models is never written to", async () => {
+  const f = fixture({ models: [], initialModels: [] });
+  await discover({ command: process.execPath, args: f.args, env: process.env });
+  assert.equal(log(f.stateDir).filter((entry) => entry.ev === "config").length, 0);
 });
 
 test("discovery: an agent that advertises no models yields an empty catalogue, not a failure", async () => {
