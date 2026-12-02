@@ -59,6 +59,12 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_ABORT_GRACE_MS = 5_000;
 /** How long dispose waits between SIGTERM and SIGKILL. */
 const TERMINATE_GRACE_MS = 2_500;
+/**
+ * The one budget a teardown shares between its kills and the proof that the tree
+ * is gone: a child that has not reported its exit by the end of it is a teardown
+ * failure, not a wait that may keep growing.
+ */
+const TEARDOWN_BUDGET_MS = 10_000;
 
 /** Command to spawn. A blank override means "not set", not "spawn nothing". */
 export function resolveCommand(command?: string): string {
@@ -81,11 +87,26 @@ export interface AcpClientOptions {
   /** How long an aborted request waits for the agent to acknowledge the cancel. */
   abortGraceMs?: number;
   /**
+   * The one budget the teardown shares between its kills and the proof that the
+   * tree is gone. Defaults to {@link TEARDOWN_BUDGET_MS}; a test may lower it to
+   * exercise the path where the tree cannot be confirmed gone within the budget.
+   */
+  teardownMs?: number;
+  /**
    * Spawn the agent in its own process group and detach it from our event loop.
    * A warm pool process must outlive idle periods and a server shutdown; teardown
    * is a group kill, so a crashed server cannot orphan the agent.
    */
   detached?: boolean;
+  /**
+   * A seam for the teardown tests: when set, the child's exit is withheld until
+   * the callback releases it. That simulates a teardown whose tree cannot be
+   * confirmed gone within the budget — the state the reference reaches through its
+   * Windows Job Object reporting "still running" — on POSIX, where a SIGKILL'd
+   * root always reports its exit in time and the path would otherwise be
+   * unreachable. Production never sets it.
+   */
+  holdChildExit?: (release: () => void) => void;
   onSessionUpdate?: (sessionId: string, update: AcpSessionUpdate) => void;
   onPermissionRequest?: PermissionHandler;
   onStderr?: (chunk: string) => void;
@@ -179,9 +200,12 @@ export function killGroup(pid: number | undefined, signal: NodeJS.Signals): void
  */
 export class AcpClient {
   private readonly options: Required<
-    Pick<AcpClientOptions, "command" | "args" | "cwd" | "requestTimeoutMs" | "abortGraceMs" | "detached">
+    Pick<
+      AcpClientOptions,
+      "command" | "args" | "cwd" | "requestTimeoutMs" | "abortGraceMs" | "detached" | "teardownMs"
+    >
   > &
-    Omit<AcpClientOptions, "command" | "args" | "cwd" | "requestTimeoutMs" | "abortGraceMs" | "detached">;
+    Omit<AcpClientOptions, "command" | "args" | "cwd" | "requestTimeoutMs" | "abortGraceMs" | "detached" | "teardownMs">;
 
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<JsonRpcId, PendingRequest>();
@@ -192,6 +216,8 @@ export class AcpClient {
   private settled = false;
   private disposed = false;
   private exited = false;
+  /** The one teardown of this child; a re-entrant dispose or close joins it. */
+  private teardown?: Promise<void>;
   /**
    * How many permission asks per ACP session are being decided right now.
    * While one is, that session's agent turn is quiet by definition (waiting
@@ -211,6 +237,7 @@ export class AcpClient {
       requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       abortGraceMs: options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS,
       detached: options.detached ?? false,
+      teardownMs: options.teardownMs ?? TEARDOWN_BUDGET_MS,
     };
 
     // Vibe's credential stack prefers an ambient MISTRAL_API_KEY over the stored
@@ -253,11 +280,11 @@ export class AcpClient {
         this.options.onExit?.(null, null);
         resolve();
       });
-      this.child.once("exit", (code, signal) => {
+      // A self-inflicted exit (we ended stdin during dispose) is a plugin
+      // teardown, not an agent bug: say so, because "retry the call" is the
+      // actionable part.
+      const reportExit = (code: number | null, signal: NodeJS.Signals | null) => {
         this.exited = true;
-        // A self-inflicted exit (we ended stdin during dispose) is a plugin
-        // teardown, not an agent bug: say so, because "retry the call" is the
-        // actionable part.
         this.settleAll(
           this.disposed
             ? new AcpError(
@@ -270,7 +297,18 @@ export class AcpClient {
         );
         this.options.onExit?.(code, signal);
         resolve();
-      });
+      };
+      if (this.options.holdChildExit) {
+        // The teardown seam: the exit is withheld until the holder releases it, so
+        // the one teardown that cannot be confirmed gone within its budget can be
+        // reached on POSIX, where a SIGKILL'd root would otherwise report its exit
+        // in time.
+        this.child.once("exit", (code, signal) =>
+          this.options.holdChildExit?.(() => reportExit(code, signal)),
+        );
+      } else {
+        this.child.once("exit", (code, signal) => reportExit(code, signal));
+      }
     });
   }
 
@@ -525,8 +563,13 @@ export class AcpClient {
   /**
    * Close the connection and the child's whole tree, and report whether it was
    * confirmed gone. The confirmation is the positive teardown the provider's
-   * retirement requires: a process that did not report its exit is not proven gone,
-   * and the caller keeps that outcome rather than assuming the tree is empty.
+   * retirement requires: `dispose` signals the group (which is what kills the
+   * descendants the root may have left running) and waits, within a shared budget,
+   * for the exit that proves it. A tree whose root has not reported its exit by
+   * the end of that budget is a teardown failure the caller keeps rather than
+   * assuming the tree is empty. A re-entrant call joins the teardown already in
+   * flight, so an unconfirmed one is a bounded failure, never a wait that keeps
+   * growing.
    */
   async close(): Promise<{ confirmed: boolean; note?: string }> {
     await this.dispose();
@@ -539,14 +582,35 @@ export class AcpClient {
 
   /**
    * Close the agent process, escalating to a group SIGTERM and then SIGKILL.
-   * Idempotent; resolves once the process is gone.
+   * Idempotent and single-flight: a re-entrant call joins the teardown already
+   * running instead of starting a second one, and both the escalation and the
+   * final wait share one budget, so the teardown is bounded and an unconfirmed
+   * one is a teardown failure rather than a wait that keeps growing.
+   *
+   * The root is the process that answers, but the GROUP is the unit of ownership:
+   * the child is spawned detached, so its pid is its group id and `kill(-pid)`
+   * reaches every descendant — including one the root left running when it exited.
+   * The group is therefore signalled even when the root already exited on its own
+   * during the grace window: an exit of the root alone is not a proof of the tree,
+   * and a tree whose root has not reported its exit within the budget is a
+   * teardown failure. This is the same contract the reference's teardown uses:
+   * signal the group, wait for the exit within a shared budget, and report what
+   * that wait proves.
    */
   async dispose(): Promise<void> {
-    if (this.disposed) {
-      await this.exitPromise;
-      return;
-    }
+    if (this.teardown) return this.teardown;
+    this.teardown = this.doDispose().catch((error) => {
+      // A teardown that throws is still a teardown: a re-entrant call must join
+      // this outcome, not start a fresh one.
+      this.teardown = undefined;
+      throw error;
+    });
+    return this.teardown;
+  }
+
+  private async doDispose(): Promise<void> {
     this.disposed = true;
+    const startedAt = Date.now();
 
     try {
       this.child.stdin.end();
@@ -554,19 +618,41 @@ export class AcpClient {
       // The pipe may already be gone; the exit path below still applies.
     }
 
-    if (!(await this.waitForExit(TERMINATE_GRACE_MS))) {
+    // The stdin grace: a well-behaved runtime exits on EOF. A root that exits here
+    // still leaves its group to be signalled below — the exit is not the proof.
+    await this.waitForExit(Math.min(TERMINATE_GRACE_MS, this.budgetLeft(startedAt)));
+
+    if (!this.isExited) {
       killGroup(this.child.pid, "SIGTERM");
-      if (!(await this.waitForExit(TERMINATE_GRACE_MS))) {
-        killGroup(this.child.pid, "SIGKILL");
-        await this.waitForExit(TERMINATE_GRACE_MS);
-      }
+      await this.waitForExit(this.budgetLeft(startedAt));
     }
 
+    if (!this.isExited) {
+      killGroup(this.child.pid, "SIGKILL");
+      await this.waitForExit(this.budgetLeft(startedAt));
+    }
+
+    // The group kill is sent in every case, not only when the root resisted the
+    // grace: it is the containment that reaches a descendant the root left
+    // running. When the group is already empty (the root was its only member)
+    // the signal is a no-op and the exit is the confirmation; otherwise the kill
+    // is what makes the exit happen, and the wait below is what proves it.
+    killGroup(this.child.pid, "SIGKILL");
+    const gone = await this.waitForExit(this.budgetLeft(startedAt));
     this.settleAll(
-      new AcpError(
-        "vibe-acp was shut down (idle reclaim, plugin reload, or an earlier failure); retry the call",
-      ),
+      gone
+        ? new AcpError(
+            "vibe-acp was shut down (idle reclaim, plugin reload, or an earlier failure); retry the call",
+          )
+        : new AcpError(
+            "vibe-acp's tree could not be confirmed gone within the teardown budget; the child was not reaped, retry the call",
+          ),
     );
+  }
+
+  /** The teardown's remaining budget: the budget minus what it has already spent. */
+  private budgetLeft(startedAt: number): number {
+    return Math.max(0, this.options.teardownMs - (Date.now() - startedAt));
   }
 
   private async waitForExit(timeoutMs: number): Promise<boolean> {
