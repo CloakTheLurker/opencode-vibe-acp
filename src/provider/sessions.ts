@@ -64,6 +64,7 @@ import {
 } from "./prompt.ts";
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts";
 import { AllowanceRefused, decideAllowance, requireIdentity, type AccountAnswer, type IdentityAnswer } from "./gate.ts";
+import { readLimits, type Limits } from "./limits.ts";
 
 /** One request the plugin admits and runs. */
 export interface RunInput {
@@ -92,6 +93,10 @@ export interface Launcher {
   readonly binary: string | undefined;
   readonly args?: readonly string[];
   readonly env: NodeJS.ProcessEnv;
+  /** The one budget the child's teardown shares; a test may lower it to exercise the unconfirmed path. */
+  readonly teardownMs?: number;
+  /** Teardown seam: withholds the child's exit until the holder releases it (tests only). */
+  readonly holdChildExit?: (release: () => void) => void;
 }
 
 export interface SessionOptions {
@@ -105,6 +110,13 @@ export interface SessionOptions {
   readonly note?: (event: string, data?: Record<string, unknown>) => void;
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number;
+  /**
+   * The per-model vision facts (ARCHITECTURE §3.2). When absent, the catalogue
+   * Vibe itself fetched is read, the same source discovery reads: a model whose
+   * entry says `vision: false` must not receive image blocks even though the
+   * runtime advertises that it takes them.
+   */
+  readonly limits?: Limits;
 }
 
 /** How long `session/cancel` gets before the tree is retired. */
@@ -311,6 +323,8 @@ export class Sessions {
   private readonly closed = new Set<string>();
   private disposed = false;
   private readonly options: SessionOptions;
+  /** The per-model vision facts, read once when no `limits` were given. */
+  private cachedLimits?: Limits;
 
   constructor(options: SessionOptions) {
     this.options = options;
@@ -318,6 +332,19 @@ export class Sessions {
 
   private note(event: string, data?: Record<string, unknown>): void {
     this.options.note?.(event, data);
+  }
+
+  /**
+   * Whether the selected model's catalogue entry says it takes image input (§3.2).
+   * The per-model source: ACP answers image support once for the whole runtime,
+   * so only the catalogue is per-model. `undefined` means the catalogue does not
+   * say, and the runtime's own answer stands rather than a restriction being
+   * invented. The catalogue is read from Vibe's own file, the same source
+   * discovery reads, and cached, so a turn never re-reads it.
+   */
+  private modelVision(modelID: string): boolean | undefined {
+    const limits = this.options.limits ?? (this.cachedLimits ??= readLimits({}));
+    return limits.vision(modelID);
   }
 
   /** Runs one request; a non-primary kind is refused with its setting (§3.3). */
@@ -448,7 +475,21 @@ export class Sessions {
   /** Reads the persisted mapping once per entry (ARCHITECTURE §3.1). */
   private async restore(entry: Entry): Promise<void> {
     if (entry.vibeSessionId !== undefined) return;
-    const value = await this.options.store.get(STORAGE_SESSION + entry.sessionID).catch(() => undefined);
+    let value: unknown;
+    try {
+      value = await this.options.store.get(STORAGE_SESSION + entry.sessionID);
+    } catch (error) {
+      // A read that THROWS is not "no mapping": it is unreadable evidence
+      // (corrupt storage, an I/O error), and seeding a fresh Vibe session on top
+      // of it would re-run the user's whole conversation. Only a genuine absent
+      // key (a `null`/`undefined` return) means "no mapping yet", which is the
+      // happy path the caller seeds.
+      throw new Refused(
+        `vibe: the saved Vibe session mapping could not be read (${sanitize(error, 200)}), so nothing was sent: ` +
+          "starting a fresh Vibe session might re-run a request that already took effect. Check the plugin's " +
+          "storage and retry once it is readable.",
+      );
+    }
     if (!value || typeof value !== "object") return;
     const record = value as Record<string, unknown>;
     if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return;
@@ -535,7 +576,11 @@ export class Sessions {
     }
     entry.seen = inflight;
     entry.unverified = undefined;
-    const stored = await this.persist(entry, inflight, unverified.messages + 1);
+    // `keepMarker`: a failed write must not invalidate the durable marker, because
+    // the marker is the only recovery evidence and the in-memory rollback below
+    // restores it for this process. The normal delivery path, by contrast, invalidates
+    // a write that could be stale, and keeps that behaviour.
+    const stored = await this.persist(entry, inflight, unverified.messages + 1, { keepMarker: true });
     if (stored !== undefined) {
       // The recovery could not be recorded, so this session is still unproven: the
       // turn must not run on it, and this process keeps reading it as unsettled
@@ -587,8 +632,19 @@ export class Sessions {
     }
   }
 
-  /** Stores the delivered count and hash (§3.1). The in-memory value moves even when the write fails. */
-  private async persist(entry: Entry, seen: Seen, messages?: number): Promise<Error | undefined> {
+  /**
+   * Stores the delivered count and hash (§3.1). The in-memory value moves even when
+   * the write fails. By default a failed write invalidates the stored row, because
+   * a partial write could be stale; `keepMarker` keeps it, for the one caller whose
+   * rollback restores the row in memory and whose row is the recovery marker itself,
+   * the only evidence a later restart has.
+   */
+  private async persist(
+    entry: Entry,
+    seen: Seen,
+    messages?: number,
+    options: { readonly keepMarker?: boolean } = {},
+  ): Promise<Error | undefined> {
     if (entry.vibeSessionId === undefined) return undefined;
     entry.seen = seen;
     entry.unverified = undefined;
@@ -602,6 +658,16 @@ export class Sessions {
       });
       return undefined;
     } catch (error) {
+      if (options.keepMarker === true) {
+        // The row stays: it is the recovery evidence, and the caller rolls the
+        // in-memory state back to it. Invalidating it here would lose the marker
+        // on a restart and re-seed the user's conversation.
+        return new Error(
+          `vibe: the session recovery could not be stored (${sanitize(error, 300)}), so the next request ` +
+            "reconciles the saved session again",
+          { cause: error },
+        );
+      }
       try {
         await this.options.store.remove(key);
       } catch (removal) {
@@ -640,7 +706,15 @@ export class Sessions {
       if (plan.restart) live.emit({ type: "text", text: NOTICE });
       const delivered = entry.seen?.count ?? 0;
       const text = plan.seedSession ? plan.seed : followUp(plan.all.slice(delivered));
-      const images = !entry.image
+      // A prompt may carry images only when the runtime AND the selected model both
+      // take them (ARCHITECTURE §3.2): the runtime's `promptCapabilities.image` says
+      // nothing about whether *this* model does, so the model's catalogue entry is
+      // the per-model answer. A `vision: false` entry is a drop, not a refusal: the
+      // text render already names the attachment as a placeholder, so nothing is
+      // lost from the conversation, and the ACP prompt never disagrees with the
+      // model OpenCode registered as text-only.
+      const modelTakesImages = this.modelVision(input.model) !== false;
+      const images = !entry.image || !modelTakesImages
         ? []
         : plan.images.slice(delivered).flat().slice(0, MAX_IMAGES_PER_PROMPT);
       if (text.length === 0) {
@@ -759,6 +833,8 @@ export class Sessions {
       args: [...(launcher.args ?? [])],
       cwd: entry.cwd,
       env: launcher.env,
+      ...(launcher.teardownMs === undefined ? {} : { teardownMs: launcher.teardownMs }),
+      ...(launcher.holdChildExit === undefined ? {} : { holdChildExit: launcher.holdChildExit }),
       detached: true,
       onSessionUpdate: (sessionId, update) => this.update(entry, sessionId, update as unknown as Record<string, unknown>),
       onPermissionRequest: (request) => this.permission(entry, request),

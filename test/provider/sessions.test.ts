@@ -171,6 +171,56 @@ test("a recovery that cannot be recorded does not run the request", async () => 
   await h.dispose();
 });
 
+test("a failed confirmation keeps the durable marker, so a restart reconciles instead of re-seeding", async () => {
+  // The previous case retries on the same instance, so a rollback that lost the
+  // on-disk marker would not be visible: this one recreates `Sessions` over the
+  // same storage and proves the marker still reconciles. A recovery that cannot be
+  // recorded must NOT invalidate the marker — it is the only recovery evidence, and
+  // losing it on a write failure would re-seed the user's conversation on a restart.
+  const storage = new MemoryStorage();
+  storage.values.set(STORAGE_SESSION + "session-1", {
+    vibeSessionId: FIRST,
+    seen: seenOf(conversation("one", "two"), 1),
+    messages: 1,
+    inflight: { ...seenOf(conversation("one", "two"), 2), messages: 1 },
+  });
+  const users = transcript(conversation("one", "two")).users;
+  const replayed = [
+    { accept: transcript(conversation("one")).seed, messageId: "u1" },
+    { accept: users.slice(1, 2).join("\n"), messageId: "u2" },
+  ];
+  const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { storage });
+
+  // The recovery is proven but cannot be written: nothing may be sent on it, and the
+  // failed write must leave the marker in place.
+  storage.failWrites = true;
+  const refused = await h.settle({ prompt: conversation("one", "two", "three") });
+  assert.ok(String((refused.error as Error).message).includes("recovery could not be recorded"));
+  assert.deepEqual(h.prompts(), []);
+  await h.dispose();
+
+  // A fresh registry over the same storage: the marker must still be there, so the
+  // session is reopened and reconciled rather than re-seeded with a fresh copy.
+  storage.failWrites = false;
+  const row = storage.values.get(STORAGE_SESSION + "session-1") as {
+    vibeSessionId: string;
+    inflight?: { count: number };
+  };
+  assert.equal(row.vibeSessionId, FIRST, "the durable marker must survive the failed write");
+  assert.equal(row.inflight?.count, 2);
+
+  const revived = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { storage });
+  const third = await revived.settle({ prompt: conversation("one", "two", "three") });
+  assert.equal(third.error, undefined);
+  // Reconciled against the existing session, not re-seeded: no `session/new`.
+  assert.equal(revived.entries("recv").filter((entry) => entry.method === "session/new").length, 0);
+  assert.equal(revived.entries("recv").filter((entry) => entry.method === "session/load").length, 1);
+  assert.equal(revived.prompts().length, 1);
+  assert.ok(revived.prompts()[0]!.includes("three"));
+  assert.ok(!revived.prompts()[0]!.includes("two"));
+  await revived.dispose();
+});
+
 test("a child that dies before any evidence leaves the marker for the replay", async () => {
   const storage = new MemoryStorage();
   // The prompt is dispatched and the runtime dies without echoing it: whether Vibe
@@ -420,6 +470,37 @@ test("a write and its invalidation both failing refuses the session here too", a
   await h.dispose();
 });
 
+test("a saved mapping that cannot be read is refused, not treated as absent", async () => {
+  // A row exists for this session: the user's conversation already ran. A read that
+  // THROWS (corrupt storage, an I/O error) is unreadable evidence, not "no mapping
+  // yet", so seeding a fresh Vibe session would silently re-run the whole
+  // conversation and burn allowance on a duplicate. The request must be refused
+  // before any child is spawned or prompt sent.
+  const storage = new MemoryStorage();
+  seeded(storage, userPrompt("one"));
+  storage.failGets = true;
+  const h = harness({ turns: [[{ text: "a" }]] }, { storage });
+
+  const refused = await h.settle({ prompt: userPrompt("one") });
+  assert.ok(String((refused.error as Error).message).includes("could not be read"));
+  // Nothing was sent: no child was started and no prompt reached the runtime.
+  assert.equal(h.entries("start").length, 0);
+  assert.deepEqual(h.prompts(), []);
+  // The stored row is untouched: once the read works, the session resumes rather
+  // than being seeded fresh.
+  assert.equal((storage.values.get(STORAGE_SESSION + "session-1") as { vibeSessionId: string }).vibeSessionId, FIRST);
+  await h.dispose();
+
+  storage.failGets = false;
+  const revived = harness({ turns: [[{ text: "b" }]] }, { storage });
+  const resumed = await revived.settle({ prompt: conversation("one", "two") });
+  assert.equal(resumed.error, undefined);
+  assert.equal(revived.entries("recv").filter((entry) => entry.method === "session/new").length, 0);
+  assert.equal(revived.entries("recv").filter((entry) => entry.method === "session/load").length, 1);
+  assert.ok(revived.prompts()[0]!.includes("two"));
+  await revived.dispose();
+});
+
 // ---------------------------------------------------------------------------
 // an unsafe mapping
 // ---------------------------------------------------------------------------
@@ -610,6 +691,50 @@ test("a crash mid-turn is retired with its descendants, and the next turn loads"
   assert.equal(h.entries("recv").filter((entry) => entry.method === "session/load").length, 1);
   assert.equal(h.prompts().length, 2);
   assert.ok(h.prompts()[1]!.includes("two"));
+  await h.dispose();
+});
+
+test("an unconfirmed teardown does not wedge the next request, which refuses within the budget", async () => {
+  // A fence retires the tree, and with the teardown seam withholding the child's
+  // exit (the way the reference reaches an unproven tree through its Windows Job
+  // Object) that retirement cannot be confirmed within the budget, so the entry
+  // keeps the unconfirmed outcome. The next request must retry the teardown
+  // through `reap` and refuse within the budget — before the fix the re-entrant
+  // teardown awaited the exit unboundedly and the next request hung forever.
+  const storage = new MemoryStorage();
+  let release: (() => void) | undefined;
+  const h = harness(
+    { turns: [[{ text: "a", afterMs: 60_000 }], [{ text: "b" }]], onCancel: "hang" },
+    { storage, cancelSettleMs: 100, teardownMs: 200, holdChildExit: (rel) => (release = rel) },
+  );
+  const abort = new AbortController();
+  const first = h.settle({ prompt: userPrompt("one"), signal: abort.signal });
+  await waitFor(() => (h.prompts().length === 1 ? true : undefined));
+  abort.abort();
+  await first;
+  // The retirement could not be confirmed (the exit is still withheld), so the
+  // entry keeps the unconfirmed teardown.
+  assert.equal(h.events.some((entry) => entry.event === "teardown.unconfirmed"), true);
+
+  // The next request must refuse within the budget, not await the exit forever.
+  const started = Date.now();
+  const second = await within(h.settle({ prompt: conversation("one", "two") }), 5_000);
+  assert.equal(second.bounded, true, "the next request must resolve within the budget, not await-forever");
+  assert.ok(second.value !== undefined);
+  assert.ok((second.value as { error: unknown }).error !== undefined);
+  assert.ok(
+    String(((second.value as { error: Error }).error as Error).message).includes("could not be confirmed gone"),
+  );
+  assert.ok(Date.now() - started < 5_000, "the next request must not hang");
+
+  // Once the exit is observed, the retry confirms the old teardown and the
+  // replacement proceeds.
+  release?.();
+  const third = await within(h.settle({ prompt: conversation("one", "two") }), 5_000);
+  assert.equal(third.bounded, true);
+  assert.equal((third.value as { error: unknown }).error, undefined);
+  assert.equal(text((third.value as { parts: LanguageModelV3StreamPart[] }).parts), "b");
+  assert.equal(h.events.some((entry) => entry.event === "teardown.confirmed"), true);
   await h.dispose();
 });
 
@@ -1753,6 +1878,36 @@ test("a non-image attachment stays a text placeholder", async () => {
   await h.dispose();
 });
 
+test("a model whose catalogue says no vision drops the image, even when the runtime takes them", async () => {
+  // The runtime advertises that it accepts image blocks, but the selected model's
+  // catalogue entry says it cannot: the prompt may not carry the image, because
+  // OpenCode registered that model as text-only and an ACP prompt that disagrees
+  // with it would fail on unsupported input. The capability is the intersection of
+  // the runtime's answer and the model's, so the image degrades to its text
+  // placeholder rather than travelling to a model that would reject it.
+  const h = harness(
+    { imageCapability: true, turns: [[{ text: "seen" }]] },
+    { limits: { context: () => undefined, vision: (modelID) => (modelID === "test-model" ? false : undefined) } },
+  );
+  await h.settle({ prompt: withImage("what is this") });
+
+  const blocks = sent(h);
+  assert.deepEqual(blocks.map((block) => block.type), ["text"]);
+  // The attachment is still named in the text, so nothing is lost from the
+  // conversation: the image is dropped, not the message.
+  assert.ok(String(blocks[0]!.text).includes("[attachment: image/png]"));
+  await h.dispose();
+
+  // The same request on a model the catalogue does not mark vision-less keeps the
+  // image: a catalogue silent about the model leaves the runtime's answer standing.
+  const allowed = harness({ imageCapability: true, turns: [[{ text: "seen" }]] }, {
+    limits: { context: () => undefined, vision: () => undefined },
+  });
+  await allowed.settle({ prompt: withImage("what is this") });
+  assert.deepEqual(sent(allowed).map((block) => block.type), ["text", "image"]);
+  await allowed.dispose();
+});
+
 // A real 1x1 blue PNG, byte-different from `PNG` (a 1x1 red one) and the same media
 // type, so the two messages render to identical text and only the payload differs.
 const OTHER_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEDAQA2dBFAAAAAAElFTkSuQmCC";
@@ -1907,6 +2062,28 @@ function occurrences(haystack: string, needle: string): number {
     index = haystack.indexOf(needle, index + needle.length);
   }
   return total;
+}
+
+/**
+ * Whether `promise` settles within `capMs`, so a teardown's boundedness can be
+ * asserted instead of waiting it out. The losing race reports `bounded: false`.
+ */
+function within<T>(
+  promise: Promise<T>,
+  capMs: number,
+): Promise<{ bounded: boolean; value?: T; error?: unknown }> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<{ bounded: false }>((resolve) => {
+    timer = setTimeout(() => resolve({ bounded: false }), capMs);
+    timer.unref?.();
+  });
+  const result = promise.then(
+    (value) => ({ bounded: true as const, value }),
+    (error: unknown) => ({ bounded: true as const, error }),
+  );
+  return Promise.race([result, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 /** A process is alive if `kill(pid, 0)` succeeds (the existence probe). */

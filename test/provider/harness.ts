@@ -41,10 +41,13 @@ export class MemoryStorage implements SessionStore {
   failWritesAfter?: number;
   /** Set to make the invalidation of a write that failed fail as well. */
   failRemoves = false;
+  /** Set to make every read fail, as a domain whose storage is corrupt or unreadable does. */
+  failGets = false;
   /** A gate a test holds to keep a write pending, as a slow storage domain does. */
   holdSet?: () => Promise<void>;
   private writes = 0;
   async get(key: string): Promise<unknown> {
+    if (this.failGets) throw new Error("the storage domain is unreadable");
     return this.values.get(key);
   }
   async set(key: string, value: unknown): Promise<void> {
@@ -98,6 +101,12 @@ export interface HarnessOptions {
   readonly directory?: DirectorySource;
   /** How long a cancel gets before the tree is retired. */
   readonly cancelSettleMs?: number;
+  /** The per-model vision facts; defaults to the catalogue Vibe itself fetched. */
+  readonly limits?: import("../../src/provider/limits.ts").Limits;
+  /** The one budget the child's teardown shares; a test may lower it to exercise the unconfirmed path. */
+  readonly teardownMs?: number;
+  /** Teardown seam: withholds the child's exit until the holder releases it (tests only). */
+  readonly holdChildExit?: (release: () => void) => void;
 }
 
 export interface Harness {
@@ -145,15 +154,22 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...process.env,
     MISTRAL_API_KEY: "synthetic-not-a-real-key",
   };
+  // A test is hermetic about per-model vision: with no `limits` given, the model
+  // takes whatever the runtime advertises (no catalogue facts), rather than reading
+  // a Vibe catalogue that lives on the machine the test runs on.
+  const limits = options.limits ?? { context: () => undefined, vision: () => undefined };
   const sessions = new Sessions({
     launcher: {
       binary: process.execPath,
       args: [AGENT, scriptPath, logPath, dir],
       env,
+      ...(options.teardownMs === undefined ? {} : { teardownMs: options.teardownMs }),
+      ...(options.holdChildExit === undefined ? {} : { holdChildExit: options.holdChildExit }),
     },
     store: storage,
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
+    limits,
     ...(options.cancelSettleMs === undefined ? {} : { cancelSettleMs: options.cancelSettleMs }),
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   });
