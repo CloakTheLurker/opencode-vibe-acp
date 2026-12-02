@@ -73,6 +73,10 @@ You can also copy the folder into `.opencode/plugins/vibe-acp/`. OpenCode loads 
 
 The OpenCode server's plugin watcher picks up changes to `opencode.jsonc`. A restart is the reliable way to apply them.
 
+## OpenChamber
+
+[openchamber-vibe-status](https://github.com/philipp-leibner/openchamber-vibe-status) is a companion extension for OpenChamber. It shows your Vibe allowance on the Usage page, lets you pick Vibe's default model, and gives the `vibe` provider the Mistral logo. The plugin works without it.
+
 ## The `vibe` provider
 
 With `vibe` as the provider, Vibe's agent is a normal model backend. OpenCode discovers the models from the running `vibe-acp` at startup. It discovers them again when the cache is older than six hours. So the picker shows the models that the installed runtime offers. Each model gets one reasoning-effort variant for every thinking level it advertises.
