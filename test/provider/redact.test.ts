@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { condenseHtmlError, sanitize, Tail } from "../../src/provider/redact.ts";
+import { condenseUpstreamError, sanitize, Tail } from "../../src/provider/redact.ts";
 
 test("sanitize: plain text passes through", () => {
   assert.equal(sanitize("hello world"), "hello world");
@@ -60,26 +60,49 @@ const CLOUDFLARE_520 = `API error occurred: Status 520 Content-Type "text/html; 
 <div class="mt-3">2026-12-02 15:15:37 UTC</div>
 </div></body></html>`;
 
-test("condenseHtmlError: a Cloudflare 5xx page becomes one line with its title, time and what to do", () => {
+test("condenseUpstreamError: a Cloudflare 5xx page becomes one line with its title, time and what to do", () => {
   assert.equal(
-    condenseHtmlError(CLOUDFLARE_520),
+    condenseUpstreamError(CLOUDFLARE_520),
     'API error occurred: Status 520 with an HTML error page instead of an answer ' +
       '("mistral.ai | 520: Web server is returning an unknown error" at 2026-12-02 15:15:37 UTC). ' +
       "This is a problem on Mistral's side and is usually brief: send the message again to continue.",
   );
 });
 
-test("condenseHtmlError: a 4xx page gets no retry advice, and a page with no prefix still reads", () => {
+test("condenseUpstreamError: a 4xx page gets no retry advice, and a page with no prefix still reads", () => {
   const page = '<html><head><title>403 Forbidden</title></head><body>nope</body></html>';
   assert.equal(
-    condenseHtmlError(`API error occurred: Status 403 Content-Type "text/html". Body: ${page}`),
+    condenseUpstreamError(`API error occurred: Status 403 Content-Type "text/html". Body: ${page}`),
     'API error occurred: Status 403 with an HTML error page instead of an answer ("403 Forbidden").',
   );
-  assert.equal(condenseHtmlError(page), 'The server answered with an HTML error page instead of an answer ("403 Forbidden").');
+  assert.equal(condenseUpstreamError(page), 'The server answered with an HTML error page instead of an answer ("403 Forbidden").');
 });
 
-test("condenseHtmlError: a message without HTML is unchanged", () => {
+test("condenseUpstreamError: a message without HTML is unchanged", () => {
   for (const message of ["Vibe budget exhausted.", "agent exited before answering (code 1)", "a < b and <b> in text"]) {
-    assert.equal(condenseHtmlError(message), message);
+    assert.equal(condenseUpstreamError(message), message);
   }
+});
+
+// ------------------------------------------------- unreadable error objects
+
+/** The error Vibe passed on when Mistral's API answered a model call with a 502 error object (2026-12-02). */
+const VALIDATION_502 =
+  "Response validation failed: 3 validation errors for Unmarshaller body.data.id Field required [type=missing, input_value={'error': {'object': 'err...'raw_status_code': 502}}, input_type=dict] body.data.model Field required [type=missing, input_value={'error': {'object': 'err...'raw_status_code': 502}}, input_type=dict] body.data.choices Field required [type=missing, input_value={'error': {'object': 'err...'raw_status_code': 502}}, input_type=dict]";
+
+test("condenseUpstreamError: an error object Vibe's client could not read becomes its status and what to do", () => {
+  assert.equal(
+    condenseUpstreamError(VALIDATION_502),
+    "Mistral's API answered with an error (502) instead of a model response. " +
+      "This is a problem on Mistral's side and is usually brief: send the message again to continue.",
+  );
+  assert.equal(
+    condenseUpstreamError(VALIDATION_502.replaceAll("502", "429")),
+    "Mistral's API answered with an error (429) instead of a model response.",
+  );
+});
+
+test("condenseUpstreamError: a validation error without a status is left as it is", () => {
+  const other = "Response validation failed: 1 validation error for Unmarshaller body.data.id Field required [type=missing]";
+  assert.equal(condenseUpstreamError(other), other);
 });

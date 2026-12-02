@@ -26,3 +26,14 @@ test("any other turn error reaches OpenCode as the same object", () => {
   assert.equal(readable(plain), plain);
   assert.equal(readable("text"), "text");
 });
+
+test("a turn error with an error object Vibe's client could not read is shortened too", () => {
+  const original = new Error(
+    "Response validation failed: 1 validation error for Unmarshaller body.data.id Field required [type=missing, input_value={'error': {'object': 'err...'raw_status_code': 503}}, input_type=dict]",
+  );
+  assert.equal(
+    (readable(original) as Error).message,
+    "Mistral's API answered with an error (503) instead of a model response. " +
+      "This is a problem on Mistral's side and is usually brief: send the message again to continue.",
+  );
+});

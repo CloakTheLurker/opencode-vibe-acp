@@ -34,16 +34,28 @@ export function sanitize(value: unknown, limit = DEFAULT_LIMIT): string {
 }
 
 const HTML_START = /<!DOCTYPE html|<html[\s>]/i;
+const RETRY = " This is a problem on Mistral's side and is usually brief: send the message again to continue.";
 
 /**
- * An error whose text carries a whole HTML page (Mistral's API sits behind
- * Cloudflare, and an outage there answers with an error page that Vibe passes on
- * verbatim) is shortened to one line: what came before the page, the page's
- * title and its timestamp, and what to do. Anything else is returned unchanged.
+ * An error from Mistral's API that Vibe passed on in a form nobody can read is
+ * shortened to one line, and for a 5xx it says what to do. Two forms are known;
+ * anything else is returned unchanged:
+ *
+ * - a whole HTML page: Mistral's API sits behind Cloudflare, and an outage there
+ *   answers with an error page. The line keeps what came before the page, its
+ *   title and its timestamp.
+ * - "Response validation failed …": the API answered with an error object where a
+ *   model response belongs, and Mistral's own client inside Vibe failed to read it
+ *   as a response. The line keeps the status the error object carries
+ *   (`'raw_status_code': 502`).
  */
-export function condenseHtmlError(message: string): string {
+export function condenseUpstreamError(message: string): string {
+  return condenseHtml(message) ?? condenseValidation(message) ?? message;
+}
+
+function condenseHtml(message: string): string | undefined {
   const start = message.search(HTML_START);
-  if (start < 0) return message;
+  if (start < 0) return undefined;
   const before = message
     .slice(0, start)
     .replace(/\s*Body:\s*$/i, "")
@@ -56,11 +68,18 @@ export function condenseHtmlError(message: string): string {
   const code = Number(/\bStatus (\d{3})\b/i.exec(before)?.[1] ?? /\bError code (\d{3})\b/i.exec(html)?.[1] ?? NaN);
   const what = `${before || "The server answered"} with an HTML error page instead of an answer`;
   const detail = [title ? `"${title}"` : "", time ? `at ${time}` : ""].filter(Boolean).join(" ");
-  const advice =
-    code >= 500 && code <= 599
-      ? " This is a problem on Mistral's side and is usually brief: send the message again to continue."
-      : "";
-  return `${what}${detail ? ` (${detail})` : ""}.${advice}`;
+  return `${what}${detail ? ` (${detail})` : ""}.${serverSide(code) ? RETRY : ""}`;
+}
+
+function condenseValidation(message: string): string | undefined {
+  if (!/\bResponse validation failed\b/i.test(message)) return undefined;
+  const status = /['"]raw_status_code['"]\s*:\s*(\d{3})\b/.exec(message)?.[1];
+  if (status === undefined) return undefined;
+  return `Mistral's API answered with an error (${status}) instead of a model response.${serverSide(Number(status)) ? RETRY : ""}`;
+}
+
+function serverSide(code: number): boolean {
+  return code >= 500 && code <= 599;
 }
 
 /** Text of an HTML fragment: tags dropped, the common entities decoded, spaces collapsed. */
