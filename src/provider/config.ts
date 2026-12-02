@@ -17,6 +17,13 @@ export const PROVIDER_ID = "vibe";
 export const PROVIDER_NAME = "Vibe";
 export const PACKAGE_NAME = "opencode-vibe-acp";
 /** `Provider.Info.package`; the host strips the prefix before the `sdk` hook sees it. */
+/**
+ * The sign-in the `vibe` integration offers: Vibe's own (`vibe --setup`), which the
+ * child reads from Vibe's credential store. OpenCode stores no secret for it; the
+ * connection only records that the user chose this sign-in.
+ */
+export const LOGIN_METHOD_ID = "vibe-login";
+export const LOGIN_METHOD_LABEL = "Vibe login (vibe --setup)";
 export const PROVIDER_PACKAGE = `aisdk:${PACKAGE_NAME}`;
 
 /** Honest client identity: Vibe reports it upstream, so it is never spoofed. */
@@ -77,6 +84,8 @@ export function parseMode(value: unknown): ApprovalMode {
 export const STORAGE_CATALOG = "models";
 /** `opencodeSessionId → { vibeSessionId, seen, messages, inflight }`. */
 export const STORAGE_SESSION = "session/";
+/** Set once the plugin connected the Vibe login itself, so a removed connection stays removed. */
+export const STORAGE_CONNECTED = "integration/connected";
 
 /** The discovered catalogue's version stamp; a mismatch discards the cache. */
 export const CATALOG_VERSION = 4;
