@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 
 import { AcpAbortError, AcpError, AcpTimeoutError, type AcpClient } from "./acp-client.ts";
@@ -51,12 +52,19 @@ const PERMISSION_ASK_DEADLINE_MS = 15 * 60 * 1000;
  */
 const TOOL_CALLS_LIMIT = 200;
 /**
- * The permission RESOURCE is capped higher than the display title: the display
+ * The permission RESOURCE is bounded higher than the display title: the display
  * is 240 chars (a UI bound), but the resource is the matching key, and two
- * distinct long actions that share a 237-char prefix would otherwise be
- * merged into one resource — so one "always" would pre-approve both. A 4000
- * cap is far beyond any realistic Vibe tool title, yet still bounds an
- * agent-controlled string, and keeps distinct actions distinct.
+ * distinct long actions that share a 237-char prefix would otherwise be merged
+ * into one resource — so one "always" would pre-approve both. The resource is
+ * the trimmed title (whitespace at either end is never part of an action name,
+ * and a title that differs only in surrounding whitespace is the same action,
+ * so it must map to the same resource), and titles longer than this cap get a
+ * random marker appended to the truncated prefix: two distinct over-long titles
+ * that share the whole 3997-char prefix must still keep distinct resources
+ * (the marker, like every other collision, would otherwise let one "always"
+ * pre-approve the other). A 4000 cap is far beyond any realistic Vibe tool
+ * title, yet still bounds an agent-controlled string; the marker bounds the
+ * rest.
  */
 const RESOURCE_TITLE_LIMIT = 4_000;
 /**
@@ -625,19 +633,26 @@ export async function decidePermission(
     // would be asking the user to approve a mystery. Decline it instead.
     return { outcome: "cancelled" };
   }
-  // Agent-controlled text becomes a permission resource: cap it. (The bridge
-  // additionally strips glob metacharacters and normalizes backslashes, so
-  // what the user approves is what the saved rule matches — never more.)
-  //
-  // The resource is the full action name (bounded at RESOURCE_TITLE_LIMIT),
-  // NOT the display title: the display is truncated at 240 for the UI, but
-  // two distinct long actions that share a 240-char prefix would otherwise be
-  // merged into one resource, so a single "always" would pre-approve both.
+  // Agent-controlled text becomes a permission resource. The resource must be
+  // collision-resistant: two distinct actions that ever share a resource let
+  // one "always" pre-approve the other (OpenCode saves the resource as a
+  // durable rule), so the bridge encodes it losslessly and wildcard-free
+  // (vibeResource, base64url). What is handed over is therefore the TRIMMED
+  // full action name — whitespace at either end is never part of the action,
+  // and a title that differs only in surrounding whitespace is the same action
+  // and maps to the same resource — NOT the display title, which is truncated
+  // at 240 for the UI and would merge two distinct long actions.
   const title = truncateForPrompt(rawTitle);
+  const trimmedTitle = rawTitle.trim();
+  // Over the cap, truncate — but two distinct over-long titles that share the
+  // whole truncated prefix must still keep distinct resources, so the cut gets
+  // a random marker appended rather than a fixed suffix (a fixed "..." would
+  // merge exactly that pair). The marker is not recoverable: an over-long
+  // action is re-asked on every occurrence, which is the fail-safe direction.
   const resourceTitle =
-    rawTitle.length > RESOURCE_TITLE_LIMIT
-      ? `${rawTitle.slice(0, RESOURCE_TITLE_LIMIT - 3)}...`
-      : rawTitle;
+    trimmedTitle.length > RESOURCE_TITLE_LIMIT
+      ? `${trimmedTitle.slice(0, RESOURCE_TITLE_LIMIT - 39)}…${randomUUID()}`
+      : trimmedTitle;
   const scope = grant
     ? `Approve for the rest of this Vibe session? ("${sanitize(grant.name ?? grant.optionId)}")`
     : "Approve once?";
@@ -842,7 +857,9 @@ export function explainTurnError(
   }
   if (/auth|api key|sign in|credential|401/i.test(message)) {
     return new VibeAcpError(
-      `${message}. Vibe is not signed in: run "vibe --setup" once, or export MISTRAL_API_KEY.` +
+      `${message}. Vibe is not signed in: run "vibe --setup" once on your Vibe subscription account. ` +
+        "The plugin deliberately does not forward an exported MISTRAL_API_KEY, so exporting a key alone " +
+        "will not fix this — sign in through Vibe's own credential store." +
         (authMethodCount > 0 ? ` (agent advertised auth methods: ${authMethodCount})` : ""),
     );
   }

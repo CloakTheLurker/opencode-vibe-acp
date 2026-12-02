@@ -490,40 +490,54 @@ test("pathFromTitle: pulls the path out of edit/write titles only", () => {
   assert.equal(pathFromTitle("read", "Open src/foo.py"), undefined, "read kinds ignored");
 });
 
-test("vibeResource: the resource is the action, literalized (no wildcards)", () => {
-  // The regression this guards: the resource used to be the fixed heading,
-  // so one "always" approved every Vibe action. It must be the action — and
-  // with OpenCode's wildcard characters stripped, so a saved rule cannot
-  // match more than the user saw (Vibe's own labels end in " *").
-  assert.equal(vibeResource("bash: git status"), "vibe: bash: git status");
-  assert.equal(vibeResource("Vibe wants to act"), "vibe: Vibe wants to act");
-  // Vibe's session patterns carry a trailing wildcard: it must not survive
-  // into the resource.
-  assert.equal(vibeResource("bash: npm test *"), "vibe: bash: npm test");
-  assert.equal(vibeResource("bash: rm -rf node_modules *"), "vibe: bash: rm -rf node_modules");
-  // Attacker-influenced wildcards in a title cannot widen the saved grant.
-  assert.equal(vibeResource("bash: *"), "vibe: bash:");
-  assert.equal(vibeResource("bash: git status ?"), "vibe: bash: git status");
-  // A title of pure wildcards must not fall back to the raw string: that
-  // would save a match-everything rule.
-  assert.equal(vibeResource("*"), "vibe: (unnamed action)");
-  assert.equal(vibeResource("****??"), "vibe: (unnamed action)");
-  // Ordinary punctuation is untouched, so rules stay close to what was shown.
-  assert.equal(vibeResource("bash: pip install requests"), "vibe: bash: pip install requests");
-});
-
-test("vibeResource: backslashes are normalized like the matcher, not left to widen", () => {
-  // OpenCode's Wildcard.match normalizes backslashes to slashes on BOTH the
-  // pattern and the input before matching. If the resource kept a raw
-  // backslash, a saved rule would match a slash-variant the user never saw.
-  // Normalize the same way the matcher does, so the saved rule is exactly
-  // the canonical string.
-  assert.equal(vibeResource("fetching from C:\\corp\\share"), "vibe: fetching from C:/corp/share");
-  assert.equal(vibeResource("edit /a/b\\c.txt"), "vibe: edit /a/b/c.txt");
-  // A title of only backslashes normalizes to slashes — a real literal that
-  // matches only itself (the placeholder is reserved for the empty case).
-  assert.equal(vibeResource("\\"), "vibe: /");
-  assert.equal(vibeResource("\\\\"), "vibe: //");
+test("vibeResource: distinct actions never share a resource (injective, wildcard-free)", () => {
+  // The regression this guards: the resource used to strip `*` and `?` from the
+  // title, which is NOT injective — distinct actions mapped to the SAME
+  // resource, and since "always" saves the resource as a durable rule, one
+  // "always" pre-approved the distinct other action. The resource must be a
+  // lossless, wildcard-free encoding of the full title, so two distinct raw
+  // titles ALWAYS produce two distinct resources, and no wildcard survives
+  // (a saved rule can never widen past the approved action).
+  const titles = [
+    "bash: git status",
+    "bash: git status ?", // old code: both stripped to "vibe: bash: git status"
+    "bash: npm test",
+    "bash: npm test *", // old code: both stripped to "vibe: bash: npm test"
+    "bash: npm test ?", // old code: same resource as the "*" variant too
+    "bash: *",
+    "bash: git status?",
+    "bash: *?*",
+    "bash: pip install requests",
+    "bash: rm -rf node_modules *",
+    "Vibe wants to act",
+    "fetching from C:\\corp\\share",
+    "fetching from C:/corp/share", // a backslash and a slash are distinct actions
+    "edit /a/b\\c.txt",
+    "\\",
+    "*",
+    "****??",
+    " ",
+    "  ", // distinct raw inputs (upstream trims before calling) — distinct resources
+    "",
+  ];
+  // The mapping is injective over the set.
+  const resources = new Set(titles.map(vibeResource));
+  assert.equal(resources.size, new Set(titles).size, "distinct titles give distinct resources");
+  // The exact colliding pairs the old wildcard-strip merged:
+  assert.notEqual(vibeResource("bash: git status"), vibeResource("bash: git status ?"));
+  assert.notEqual(vibeResource("bash: npm test"), vibeResource("bash: npm test *"));
+  assert.notEqual(vibeResource("bash: npm test *"), vibeResource("bash: npm test ?"));
+  // No OpenCode wildcard (or the normalized backslash) survives into the
+  // resource, so a saved rule cannot widen; and no resource is empty.
+  for (const title of titles) {
+    const resource = vibeResource(title);
+    assert.match(resource, /^vibe:/, "stable, recognizable prefix");
+    assert.doesNotMatch(resource, /[*?]/, `wildcard-free resource for ${JSON.stringify(title)}`);
+    assert.doesNotMatch(resource, /[\\/]/, `no slash or backslash in resource for ${JSON.stringify(title)}`);
+  }
+  // The encoding is stable for stable input: the same title re-encodes to the
+  // same resource, so a re-ask after a restart matches the saved rule.
+  assert.equal(vibeResource("bash: git status"), vibeResource("bash: git status"));
 });
 
 test("the permission resource keeps full long actions distinct (not display-truncated)", () => {
