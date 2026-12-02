@@ -1,9 +1,9 @@
 # opencode-vibe-acp
 
-An OpenCode plugin for **Mistral Vibe's own agent** over the [Agent Client Protocol](https://agentclientprotocol.com/) (`vibe-acp`). It has two surfaces:
+An OpenCode plugin for Mistral Vibe's own agent. It talks to Vibe over the [Agent Client Protocol](https://agentclientprotocol.com/) (`vibe-acp`) and gives OpenCode two ways to use it:
 
-- **A provider** — `vibe`, selectable in the model picker alongside your other providers. Pick a Vibe model and a reasoning-effort variant, and OpenCode drives the conversation through Vibe's own agent as if it were a normal model: one persistent `vibe-acp` session per OpenCode session, Vibe's native permission prompts bridged to OpenCode's own, and a fail-closed gate that refuses the first prompt if the account is not on a Vibe allowance.
-- **A `vibe` tool** — delegate one self-contained task to Vibe for a single turn and get its final message plus token counts back as the tool result.
+- **A provider called `vibe`.** It appears in the model picker next to your other providers. Pick a Vibe model and a reasoning-effort variant, and OpenCode runs the conversation through Vibe's agent as if Vibe were a normal model. Each OpenCode session gets one persistent `vibe-acp` session. Vibe's permission prompts go through OpenCode's own. Before the first prompt, a gate checks that the account is on a Vibe allowance and refuses the prompt if it is not.
+- **A `vibe` tool.** It hands one self-contained task to Vibe for a single turn. The tool result is Vibe's final message and its token counts.
 
 ```text
 opencode ─┬─ provider (primary turns) ──▶ one vibe-acp per session ──▶ Mistral models
@@ -12,32 +12,34 @@ opencode ─┬─ provider (primary turns) ──▶ one vibe-acp per session �
 
 ## Why
 
-From 1 December 2026 Mistral counts usage made through "third-party coding tools or harnesses" against the small monthly **API** allowance instead of the **Vibe** allowance. Sessions served by Mistral's own agent — `vibe-acp` (ACP) and headless `vibe -p` — keep drawing from the Vibe allowance whichever client launches them, according to Mistral support.
+From 1 December 2026, Mistral counts usage through "third-party coding tools or harnesses" against the small monthly **API** allowance instead of the **Vibe** allowance. According to Mistral support, sessions that Mistral's own agent serves still draw from the Vibe allowance, whichever client launches them. That covers `vibe-acp` (ACP) and headless `vibe -p`. What counts is that Vibe is the agent, not the ACP client name that the editor declares. Only a tool that calls the models directly with your Vibe key moves to the API allowance.
 
-According to Mistral support, client identity does not decide billing; what counts is that Vibe is the agent. The provider surface exists so OpenCode can use that agent as a normal model backend; the `vibe` tool is the one-shot form for a self-contained task. Both keep the model calls in Vibe, so they bill to the Vibe allowance.
+The provider lets OpenCode use Vibe's agent as a normal model backend. The `vibe` tool is the one-shot form for a self-contained task. Both keep the model calls inside Vibe, so both bill to the Vibe allowance.
 
-Keep a monthly balance cross-check anyway: run one sized turn after the metering reset and compare both balances. The provider's stream reports per-turn usage as OpenCode's own (that is the point of a provider); the `vibe` tool reports its tokens in `metadata.usage`, deliberately not as the session's own usage, so a tool call never inflates OpenCode's claimed spend.
+Mistral classifies usage on its servers, so check your balances once a month anyway. After the metering reset, run one turn of known size and compare both balances. The provider's stream reports the usage of each turn as OpenCode's own usage, because that is what a provider does. The `vibe` tool reports its tokens in `metadata.usage` and not as the session's usage. This way a tool call never inflates the spend that OpenCode shows. These counts are what the monthly check needs.
 
 ## Requirements
 
-- OpenCode v2 with the shared plugin server. The plugin source is TypeScript that OpenCode loads with its own runtime; nothing here spawns `node` itself (the child is `vibe-acp`, a Python script).
-- POSIX (macOS or Linux). The process-group kill, the pid-registry orphan sweep (`ps`), and the PATH lookup are POSIX-only; on Windows the plugin still spawns and talks to `vibe-acp`, but orphans are never reaped and kills reach only the direct process.
-- Node ≥ 22.18 for `npm test` and type-stripping of the `.ts` sources (older 22.x needs `--experimental-strip-types`).
-- Mistral Vibe installed, so `vibe-acp` is on `PATH`:
+- OpenCode v2 with the shared plugin server. The plugin source is TypeScript, and OpenCode loads it with its own runtime. The plugin never starts `node` itself. Its child process is `vibe-acp`, a Python script.
+- POSIX (macOS or Linux). The process-group kill, the orphan sweep through the pid registry (`ps`) and the `PATH` lookup work on POSIX only. On Windows the plugin still starts `vibe-acp` and talks to it. But it never reaps orphans, and a kill reaches only the direct process.
+- Node ≥ 22.18 for `npm test` and for type stripping of the `.ts` sources. Older 22.x versions need `--experimental-strip-types`.
+- Mistral Vibe, installed so that `vibe-acp` is on `PATH`:
 
   ```bash
   uv tool install --python 3.12 mistral-vibe   # NOT 3.14: tree-sitter has no wheel > 3.12
   ```
 
-  On Python newer than 3.12 the install fails building `tree-sitter`; pin with `--python 3.12`.
+  On Python newer than 3.12 the install fails while it builds `tree-sitter`. Pin the version with `--python 3.12`.
 
-- Vibe signed in: run `vibe --setup` once, with your Vibe subscription account. The plugin reuses Vibe's own credential store and never reads your key. Do **not** rely on `export MISTRAL_API_KEY`: the plugin deliberately strips `MISTRAL_API_KEY` from the environment before spawning `vibe-acp` (an ambient API key would draw the turn onto the API allowance instead of the Vibe allowance), so an exported key alone will still fail auth. Sign in through Vibe's own store instead.
+- A signed-in Vibe. Run `vibe --setup` once with your Vibe subscription account. The plugin uses Vibe's own credential store and never reads your key.
 
-> **Pin the version.** `vibe-acp` 3.1.x is young and client-side behavior changes fast (client-side tool delegation went inert in 3.1.5). The plugin checks the agent's reported version at startup and refuses anything outside 3.1.x loudly, rather than silently adapting to a protocol drift. Update the check in `src/protocol.ts` when you move versions.
+  Do **not** rely on `export MISTRAL_API_KEY`. The plugin removes `MISTRAL_API_KEY` from the environment before it starts `vibe-acp`, because a key in the environment would bill the turn to the API allowance. So an exported key alone still fails authentication. Sign in through Vibe's own store.
+
+> **Pin the version.** `vibe-acp` 3.1.x is young, and its client-side behavior changes fast. For example, client-side tool delegation stopped working in 3.1.5. At startup the plugin checks the version that the agent reports. It refuses anything outside 3.1.x with a clear error and does not quietly adapt to protocol changes. When you move to another version, update the check in `src/protocol.ts`.
 
 ## Install
 
-The plugin is a local directory. Install its one dependency first (the `@opencode/plugin` SDK is resolved from the plugin's own `node_modules`), then point OpenCode at it:
+The plugin is a local directory. First install its one dependency, because OpenCode loads the `@opencode/plugin` SDK from the plugin's own `node_modules`. Then point OpenCode at the directory:
 
 ```bash
 cd opencode-vibe-acp
@@ -52,7 +54,7 @@ npm install
 }
 ```
 
-or copy the folder into `.opencode/plugins/vibe-acp/`, which loads automatically. Optional plugin options (object form):
+You can also copy the folder into `.opencode/plugins/vibe-acp/`. OpenCode loads plugins there automatically. The object form takes optional settings:
 
 ```jsonc
 {
@@ -69,30 +71,85 @@ or copy the folder into `.opencode/plugins/vibe-acp/`, which loads automatically
 }
 ```
 
-Config changes to `opencode.jsonc` are picked up by the OpenCode server's plugin watcher; a restart is the reliable way to apply them.
+The OpenCode server's plugin watcher picks up changes to `opencode.jsonc`. A restart is the reliable way to apply them.
 
 ## The `vibe` provider
 
-Selecting `vibe` as a provider makes Vibe's agent a normal model backend. OpenCode discovers the models from the running `vibe-acp` at startup (and re-discovers when the six-hour cache is stale), so the picker shows whatever the installed runtime actually offers — each model with a reasoning-effort variant for every thinking level it advertises. The variant you pick (or the model's strongest advertised level, when you pick none) is what each turn runs at; the approval policy is set the same way through the model's `mode` option.
+With `vibe` as the provider, Vibe's agent is a normal model backend. OpenCode discovers the models from the running `vibe-acp` at startup. It discovers them again when the cache is older than six hours. So the picker shows the models that the installed runtime offers. Each model gets one reasoning-effort variant for every thinking level it advertises.
 
-A few things the provider does that the tool does not:
+Each turn runs at the variant you pick. If you pick none, it runs at the model's strongest advertised level. You set the approval policy the same way, through the model's `mode` option.
 
-- **One session, kept alive.** Each OpenCode session gets its own `vibe-acp` session that survives across turns, so Vibe's agent keeps the conversation's context instead of re-reading it every time. On a plugin reload the cached model resolves to the new runtime by a per-activation generation, never to a disposed one.
-- **Vibe's asks become OpenCode's.** When Vibe wants to run something it gates, the request is mapped to OpenCode's own permission actions (`shell`, `edit`, `read`, `external_directory`, …) and asserted through OpenCode's policy, which may show OpenCode's normal approval prompt. Only a one-time grant is ever sent back to Vibe — never the permanent, session-scoped or path-scoped option, so a relayed "always" can't rewrite `~/.vibe/config.toml`. What cannot be mapped is refused, not silently allowed.
-- **Signed in through Vibe, connected once.** The provider comes with a `vibe` integration whose only sign-in is "Vibe login (vibe --setup)": OpenCode stores no key, the child uses Vibe's own credential store. The first activation connects it for you, so the provider is active and clients show it as connected with its models. If you remove that connection, the provider is off until you connect the Vibe login again; the plugin does not recreate it.
-- **OpenCode's tools, for Vibe.** Each Vibe session is opened with a loopback MCP server, `opencode`, that offers the tools OpenCode has registered: your MCP servers (Zotero, …), OpenChamber's tools (`openchamber_render`, `openchamber_knowledge`, …) and other plugins' tools. Not offered: this plugin's own `vibe`/`vibe_budget`, OpenCode's file and shell built-ins (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell` — Vibe has its own) and `subagent`. Vibe finds them with its tool search and calls them as `mcp_opencode.<tool>`; the call is shown in the chat under the tool's own name. Every call is checked once by OpenCode's permission system, under the tool's own permission name (or its id), with the tool id as the resource — Vibe's ask when it asks, otherwise before the call runs — and then runs in OpenCode with the session, the assistant message and Vibe's call id, so OpenChamber attaches pages and cards to the right part. The server listens on 127.0.0.1 only, and each session's route needs its own random token in the path and the bearer header. The host's `execute.before`/`execute.after` hooks do not run for bridged calls.
-- **Vibe's subagents as child sessions.** When Vibe starts a subagent (`agents.spawn`), the provider creates an OpenCode child session for it — under the session that spawned it, titled `<agent>: <task>`, so OpenChamber lists it with the session's subagents — and gives it the task. That child never reaches Vibe: its turn shows the subagent's work as it lands (reasoning, tool calls with their results, the report) and ends when the subagent does, with no tokens spent. Vibe 3.1.x sends none of this over ACP and will not reopen a child session, so the transcript is read from Vibe's own session store (`$VIBE_HOME/logs/session/unified/<child>`); that format is private, so the reader accepts only `mistral.vibe.unified-session-store/v1` with every chunk matching its checksum, and anything else ends the child with a note instead of a guess. When the child finishes, OpenCode hands its answer back to the parent as a new message; Vibe already has that report, so the provider records it as delivered without prompting Vibe again. A finished child cannot be continued.
-- **Fail-closed before the first prompt.** Before a session's first turn, the provider reads the account over ACP and refuses it unless it is on a Vibe allowance with pay-as-you-go off — otherwise the turn would burn the API allowance. There is no escape hatch: the gate runs unconditionally, because the provider has no one to ask mid-turn. (The `vibe` tool's gate honors `VIBE_ALLOWANCE_GATE=0` for scripting.)
-- **No turn deadline.** A provider turn is a whole Vibe agent run (a build, a test suite), so it runs until Vibe answers, you press stop, or the child dies — there is no client-side timeout to cut it off while Vibe keeps working. If a previous turn was cut off and Vibe still reports it as running, the provider cancels it and re-sends the same prompt for up to five seconds while Vibe winds it down; that refusal admits nothing, so the retry cannot duplicate your message.
-- **Primary turns only.** Title generation, compaction and other utility requests are refused with an error naming the setting to point elsewhere: set `agents.title.model` and `agents.compaction.model` to a non-Vibe model. Vibe keeps its own title and compaction.
+The provider does several things that the tool does not.
 
-Two honest caveats, documented because they bite:
+### One session per OpenCode session
 
-- **Picking a model or a thinking level writes to `~/.vibe/config.toml`.** ACP has no session-scoped model option in Vibe 3.1.x — `mode` is the only one — so changing the model or the effort writes Vibe's shared config and persists for other Vibe clients (the CLI, a different editor). The provider writes the value it needs for the turn, but it cannot avoid touching the file. If your Vibe config is load-bearing, expect the provider to have set the active model and thinking in it. Model *discovery* walks every model the same way to read its thinking levels, so it puts back the model and level it found once the walk is done; discovery alone leaves your Vibe default as it was.
-- **Containment is a process-group kill, not a Job Object.** The reference design isolates each child in a Windows Job Object. This plugin runs on POSIX: each child runs in its own process group, so a kill reaches its whole tree, not just the `vibe-acp` root, and the tool's on-disk pid registry additionally reaps children a crashed server left behind at startup (provider children are not registered there). There is no tree guarantee the way a Job Object gives on Windows: we cannot prove a finished turn left nothing running beside `vibe-acp`, so a fenced turn always retires the tree rather than keeping the child. For hard boundaries, use OS-level isolation (a container or a throwaway checkout).
+Each OpenCode session gets its own `vibe-acp` session, and that session lives across turns. This lets Vibe's agent keep the context of the conversation instead of reading it again every time. After a plugin reload, a cached model finds the new runtime through a generation id per activation. It never reaches a runtime that was shut down.
+
+### Vibe's permission requests go through OpenCode
+
+When Vibe wants to run something that it gates, the provider maps the request to OpenCode's own permission actions (`shell`, `edit`, `read`, `external_directory`, …). It checks them against OpenCode's policy, which can show OpenCode's normal approval prompt.
+
+The provider only ever sends a one-time grant back to Vibe. It never sends the permanent, session-scoped or path-scoped option, so a relayed "always" cannot rewrite `~/.vibe/config.toml`. The provider refuses a request that it cannot map. It never allows one silently.
+
+### Signed in through Vibe, connected once
+
+The provider comes with a `vibe` integration. Its only sign-in method is "Vibe login (vibe --setup)". OpenCode stores no key, and the child uses Vibe's own credential store. The first activation connects this login for you. The provider is then active, and clients show it as connected, with its models.
+
+If you remove that connection, the provider stays off until you connect the Vibe login again. The plugin does not create the connection a second time.
+
+### OpenCode's tools for Vibe
+
+The provider opens each Vibe session with a local MCP server called `opencode`. That server offers the tools that OpenCode has registered:
+
+- your MCP servers (Zotero, …)
+- OpenChamber's tools (`openchamber_render`, `openchamber_knowledge`, …)
+- other plugins' tools
+
+It does not offer this plugin's own `vibe` and `vibe_budget`, OpenCode's file and shell built-ins (`read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`) or `subagent`. Vibe has its own file and shell tools.
+
+Vibe finds these tools with its tool search and calls them as `mcp_opencode.<tool>`. The chat shows each call under the tool's own name.
+
+OpenCode's permission system checks every call once. It uses the tool's own permission name, or its id if it has none, and the tool id as the resource. The check happens when Vibe asks for permission. If Vibe does not ask, the check happens before the call runs. The call then runs in OpenCode with the session, the assistant message and Vibe's call id. OpenChamber uses these to attach pages and cards to the right part of the chat.
+
+The server listens on 127.0.0.1 only. Each session's route needs its own random token, in the path and in the bearer header. The host's `execute.before` and `execute.after` hooks do not run for these calls.
+
+### Vibe's subagents as child sessions
+
+When Vibe starts a subagent (`agents.spawn`), the provider creates an OpenCode child session for it and gives it the task. The child sits under the session that spawned it, with the title `<agent>: <task>`. That is how OpenChamber lists it with that session's subagents.
+
+The child never sends anything to Vibe. Its turn shows the subagent's work as it arrives: reasoning, tool calls with their results, and the report. The turn ends when the subagent ends, and it spends no tokens.
+
+Vibe 3.1.x sends none of this over ACP, and it does not reopen a child session. So the provider reads the transcript from Vibe's own session store (`$VIBE_HOME/logs/session/unified/<child>`). That format is private. The reader accepts only `mistral.vibe.unified-session-store/v1`, and every chunk must match its checksum. In any other case the child ends with a note and does not guess.
+
+When the child finishes, OpenCode passes its answer back to the parent as a new message. Vibe already has that report, so the provider records the message as delivered and does not prompt Vibe again. You cannot continue a finished child.
+
+### A gate before the first prompt
+
+Before a session's first turn, the provider reads the account over ACP. It refuses the account unless it is on a Vibe allowance with pay-as-you-go off. Otherwise the turn would use up the API allowance. This gate always runs, because nobody can answer a question in the middle of a turn. The `vibe` tool's gate accepts `VIBE_ALLOWANCE_GATE=0` for scripts.
+
+### No turn deadline
+
+A provider turn is a whole run of Vibe's agent, such as a build or a test suite. It runs until Vibe answers, you press stop, or the child dies. No client-side timeout cuts it off while Vibe still works.
+
+Sometimes a previous turn was cut off, and Vibe still reports it as running. The provider then cancels that turn and sends the same prompt again, for up to five seconds, while Vibe stops the old turn. Vibe accepts nothing when it refuses a prompt this way, so the retry cannot send your message twice.
+
+### Primary turns only
+
+The provider refuses title generation, compaction and other utility requests. The error names the setting to change: set `agents.title.model` and `agents.compaction.model` to a model that is not Vibe. Vibe keeps its own title and compaction.
+
+### Limits to know
+
+**Picking a model or a thinking level writes to `~/.vibe/config.toml`.** In Vibe 3.1.x, ACP has no model option for a single session. Its only session option is `mode`. So a change of model or effort writes Vibe's shared config. It stays there for other Vibe clients, such as the CLI or another editor.
+
+The provider writes the value that the turn needs, and it cannot avoid touching the file. If you depend on your Vibe config, expect the provider to have set the active model and thinking level in it.
+
+Model discovery switches through every model the same way to read its thinking levels. When it is done, it restores the model and level it found. Discovery alone leaves your Vibe default as it was.
+
+**Containment is a process-group kill, not a Job Object.** The reference design puts each child in a Windows Job Object. This plugin runs on POSIX, where each child runs in its own process group. A kill reaches the whole process tree, not only the `vibe-acp` root. At startup, the tool's on-disk pid registry also reaps children that a crashed server left behind. Provider children are not in that registry.
+
+A process group gives no guarantee about the tree, as a Job Object does on Windows. The plugin cannot prove that a finished turn left nothing running next to `vibe-acp`. So a stopped turn always ends the whole tree instead of keeping the child. For hard boundaries, use isolation at the OS level, such as a container or a throwaway checkout.
 
 ## The `vibe` tool
-
 
 ```jsonc
 {
@@ -106,19 +163,19 @@ Two honest caveats, documented because they bite:
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `prompt` | yes | — | Self-contained task. Vibe cannot see the OpenCode conversation: state the goal, the files/directories, and what counts as done. |
-| `cwd` | no | session dir | Working directory for the Vibe session. Relative paths resolve against the session directory. |
-| `mode` | no | `smart-approve` | Vibe's approval policy: `ask` / `accept-edits` / `smart-approve` / `auto-approve`. Determines which actions generate permission requests at all. |
-| `permission` | no | `ask` | How Vibe's `request_permission` calls are answered: `ask` (normal OpenCode prompt) / `approve` / `deny`. |
-| `timeoutSeconds` | no | 900 | Turn budget (5-3600). |
+| `prompt` | yes | none | The task. Vibe cannot see the OpenCode conversation, so state the goal, the files or directories, and what counts as done. |
+| `cwd` | no | session dir | Working directory for the Vibe session. A relative path resolves against the session directory. |
+| `mode` | no | `smart-approve` | Vibe's approval policy: `ask`, `accept-edits`, `smart-approve` or `auto-approve`. It decides which actions create permission requests at all. |
+| `permission` | no | `ask` | How the plugin answers Vibe's `request_permission` calls: `ask` (the normal OpenCode prompt), `approve` or `deny`. |
+| `timeoutSeconds` | no | 900 | Time limit for the turn (5-3600). |
 
-There is deliberately **no** per-call `model` / `thinking` input: ACP exposes no session-scoped model option, and Vibe's only session option is `mode`. Setting model or thinking goes through Vibe's config mutation, which **persists** to `~/.vibe/config.toml` and would clobber your CLI defaults. Vibe runs on its config default.
+The tool has **no** `model` or `thinking` input on purpose. ACP has no model option for a single session, and Vibe's only session option is `mode`. A model or thinking change goes through Vibe's config, which **keeps** it in `~/.vibe/config.toml` and would overwrite your CLI defaults. Vibe runs on its config default.
 
-The pending call reports what Vibe is doing — `starting vibe-acp`, `thinking`, `replying`, `running: <tool>`, and `… (silent 12s)` when nothing has arrived for a while. The final result is the reply plus a structured summary (tool count, files touched, applied mode, usage, duration); the final text is capped at 60k characters with a `truncated` flag.
+While the call runs, it shows what Vibe is doing: `starting vibe-acp`, `thinking`, `replying`, `running: <tool>`, and `… (silent 12s)` when nothing has arrived for a while. The final result is the reply and a summary: tool count, files touched, applied mode, usage and duration. The final text has a limit of 60k characters. A longer text gets cut and carries a `truncated` flag.
 
-### `vibe_budget` — the monthly allowance
+### `vibe_budget`: the monthly allowance
 
-A second tool with no inputs: it reads the monthly Vibe Code allowance from Mistral's billing API (plan, percentage used, initial budget, reset date, pay-as-you-go) and returns it as text, e.g.
+A second tool with no inputs. It reads the monthly Vibe Code allowance from Mistral's billing API and returns it as text: plan, percentage used, initial budget, reset date and pay-as-you-go. For example:
 
 ```text
 plan: EDU
@@ -127,23 +184,29 @@ resets: 2026-12-01T00:00:00Z
 pay-as-you-go: off
 ```
 
-Use it to answer "how much Vibe budget is left?" or to explain a `Vibe budget exhausted` error. It is read-only, costs no tokens, and runs the lookup inside Vibe's own venv, so your sign-in is resolved by Vibe's credential stack and never touches this plugin. To point the reader at a specific interpreter (e.g. a wrapper `command` that has no venv of its own), set `VIBE_PYTHON`.
+Use it to answer "how much Vibe budget is left?" or to explain a `Vibe budget exhausted` error. It only reads and costs no tokens. It runs the lookup inside Vibe's own venv, so Vibe's credential stack handles your sign-in, and the plugin never sees it. To use a specific interpreter, set `VIBE_PYTHON`. You need this, for example, for a wrapper `command` that has no venv of its own.
 
 ## Permissions: four layers
 
-Behavior outside `mode` and `permission` is governed by Vibe's own config (`~/.vibe/config.toml`): its tool allowlists, bash allow/deny lists, `outside_workdir`, trusted folders.
+Vibe's own config (`~/.vibe/config.toml`) controls everything that `mode` and `permission` do not: its tool allowlists, the bash allow and deny lists, `outside_workdir` and the trusted folders.
 
-1. **`mode`** (per call) — Vibe's approval policy. Default `smart-approve`: a classifier runs calls it judges safe and holds back risky ones. `accept-edits` is the fallback if you want deterministic behavior; `auto-approve` is for disposable environments only.
-2. **`permission`** (per call) — how Vibe's `request_permission` calls are answered. Default `ask`: each request is bridged to OpenCode's normal permission UI (approve once / always / reject). What is approved is the action Vibe named (its tool title, encoded losslessly and wildcard-free, so two distinct actions never share a saved rule and no saved rule can match more than the user approved). Two scopes to know: the grant sent to **Vibe** is the session-scoped one (never the permanent one, which rewrites `~/.vibe/config.toml`), while OpenCode's "always" additionally saves the exact action pattern as a **durable project-level** allow rule — review or remove it in your permission settings. A **rejection with feedback** (a deny rule, or typing a reason into the prompt) ends the Vibe turn and hands the reason back to the model as the result (`stopReason: "permission_rejected"`); a plain rejection only cancels that one request, and Vibe moves on its own way.
-3. **OpenCode permission UI** — approve once / always / reject, live, while the turn runs.
-4. **`~/.vibe/config.toml`** — persistent, user-managed: per-tool permissions, bash allow/deny lists, `outside_workdir`, trusted folders.
+1. **`mode`** (per call): Vibe's approval policy. The default is `smart-approve`. A classifier runs the calls it judges safe and holds back the risky ones. Use `accept-edits` if you want predictable behavior. Use `auto-approve` only in environments you can throw away.
+2. **`permission`** (per call): how the plugin answers Vibe's `request_permission` calls. The default is `ask`. The plugin sends each request to OpenCode's normal permission UI (approve once, always, reject).
 
-Two honest caveats, documented here because they bite:
+   You approve the action that Vibe named. The plugin encodes Vibe's tool title for that without loss and without wildcards. Two different actions never share a saved rule, and a saved rule never matches more than you approved.
 
-- **`permission: "deny"` only refuses requests; it does not make the session read-only.** Vibe 3.1.x runs its own native file/shell tools with no sandbox and no client-side delegation, so OpenCode's sandbox and diff rendering do not apply. What Vibe's `mode` and config allow still happens. For hard boundaries, use OS-level isolation (a container or a throwaway checkout).
-- **The permission bridge is lossy.** Mapped Vibe permissions do not line up with OpenCode's `bash`/`edit` rules, so the bridge uses a custom action (`vibe`) with a pattern over Vibe's tool title. Unmatched rules resolve to `ask`, so the prompt UI still works — you just can't pre-approve Vibe actions with existing OpenCode permission rules.
+   Two scopes apply. The grant that goes to **Vibe** is the session-scoped one, never the permanent one, which would rewrite `~/.vibe/config.toml`. OpenCode's "always" also saves the exact action pattern as a **lasting allow rule for the project**. You can review or remove it in your permission settings.
 
-Starter `~/.vibe/config.toml`:
+   A **rejection with feedback** is a deny rule, or a reason that you type into the prompt. It ends the Vibe turn and gives the reason back to the model as the result (`stopReason: "permission_rejected"`). A plain rejection cancels only that one request, and Vibe continues in its own way.
+3. **OpenCode permission UI**: approve once, always or reject, live, while the turn runs.
+4. **`~/.vibe/config.toml`**: lasting settings that you manage. They cover permissions per tool, the bash allow and deny lists, `outside_workdir` and the trusted folders.
+
+Two limits apply here:
+
+- **`permission: "deny"` only refuses requests. It does not make the session read-only.** Vibe 3.1.x runs its own file and shell tools with no sandbox and no client-side delegation. OpenCode's sandbox and diff view do not apply. Whatever Vibe's `mode` and config allow still happens. For hard boundaries, use isolation at the OS level, such as a container or a throwaway checkout.
+- **The permission bridge loses detail.** Vibe's permissions do not match OpenCode's `bash` and `edit` rules. So the bridge uses a custom action (`vibe`) with a pattern over Vibe's tool title. Rules that match nothing resolve to `ask`, so the prompt still works. But you cannot pre-approve Vibe actions with your existing OpenCode permission rules.
+
+A starting point for `~/.vibe/config.toml`:
 
 ```toml
 [tools.bash]
@@ -154,20 +217,24 @@ denylist = ["rm -rf"]
 outside_workdir = "deny"
 ```
 
-Tip: point `[utility_models] smart_approve` at a small fast model — each classification is a separate model call.
+Tip: point `[utility_models] smart_approve` at a small, fast model. Each classification is a separate model call.
 
 ## Lifecycle
 
-- One warm `vibe-acp` per working directory, reused across calls while idle (each process is 160-280 MB RSS, so the pool is small and LRU, default cap 2). Each ACP session is closed when its turn ends, so the warm process does not accumulate session history.
-- Per-process active-prompt refcount: one call's cancel or idle expiry never kills a sibling call on the same process.
-- A prompt settles on process exit or a "no update for N" **silence** timeout (default 120s) — never by waiting out `timeoutSeconds` on a hung agent. The silence window is paused while you are answering a permission prompt (per session, so it cannot blind a sibling turn's hang detector), so a slow decision is not read as a hang. The wait is bounded: after 15 minutes without an answer the request is cancelled and Vibe decides what to do next.
-- Each agent runs in its own process group; teardown is a group kill. On plugin unload every warm process is killed.
-- A startup sweep reaps `vibe-acp` children left by a crashed OpenCode server, using an on-disk pid registry (`~/.local/share/opencode-vibe-acp/pids.<server-pid>-<run-id>.json`, one file per server instance, so two servers can never clobber each other's rows and a recycled pid cannot adopt a dead server's file). It verifies each recorded pid still looks like a `vibe-acp` before killing, so a recycled pid now owned by an unrelated process is dropped from the registry but spared. A `vibe-acp` you started by hand never appears in that registry and is never touched.
-- Cancelling during the ~6.5s cold start, or late in a quiet stretch, reports **cancelled**, not timed out.
+- The tool keeps one warm `vibe-acp` per working directory and reuses it while it is idle. Each process uses 160-280 MB RSS, so the pool is small and evicts the least recently used process. Its default limit is 2. The tool closes each ACP session when its turn ends, so the warm process does not collect session history.
+- Each process counts its active prompts. One call's cancel or idle timeout never kills another call on the same process.
+- A prompt ends when the process exits, or when nothing arrives for a while (the silence timeout, 120s by default). It never ends by waiting out `timeoutSeconds` on a hung agent.
+
+  The silence timer pauses while you answer a permission prompt, so a slow decision does not count as a hang. The pause applies per session, so it cannot hide a hang in another turn. The wait has a limit: after 15 minutes without an answer, the plugin cancels the request and Vibe decides what to do next.
+- Each agent runs in its own process group, and teardown kills the group. When the plugin unloads, it kills every warm process.
+- At startup, a sweep reaps `vibe-acp` children that a crashed OpenCode server left behind. It uses a pid registry on disk (`~/.local/share/opencode-vibe-acp/pids.<server-pid>-<run-id>.json`). Each server instance has its own file. So two servers never overwrite each other's rows, and a reused pid cannot take over a dead server's file.
+
+  Before it kills a recorded pid, the sweep checks that the process still looks like `vibe-acp`. If the pid now belongs to an unrelated process, the sweep removes it from the registry and leaves the process alone. A `vibe-acp` that you started by hand is never in the registry, and the sweep never touches it.
+- A cancel during the cold start of about 6.5s, or late in a quiet stretch, reports **cancelled**, not a timeout.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Parts are ported from [opencode-vibe-agent](https://github.com/PVLPM/opencode-vibe-agent) (MIT); its notice is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+MIT, see [LICENSE](LICENSE). Parts come from [opencode-vibe-agent](https://github.com/PVLPM/opencode-vibe-agent), also MIT. Its notice is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Development
 
@@ -178,35 +245,37 @@ npm test               # offline, against test/fake-agent.mjs — no tokens spen
 npm run test:live      # real vibe-acp: a few minimal turns, spends Vibe allowance
 ```
 
-The offline suite drives a scripted ACP agent (`test/fake-agent.mjs`) that can misbehave on purpose — unparsable frames, a dying process, a hung prompt, an unknown version, and permission requests in the exact wire shape the real agent produces (including the no-`title` case) — so transport and permission failures are covered without touching Mistral.
+The offline suite drives scripted ACP agents instead of Mistral, so it tests transport and permission failures without spending tokens. The agents can misbehave on purpose: frames that do not parse, a process that dies, a prompt that hangs, an unknown version. They send permission requests in the exact wire shape of the real agent, including the case without a `title`.
 
-`test:live` costs a few turns and needs a trusted Vibe directory:
+`test:live` costs a few turns and needs a directory that Vibe trusts:
 
 ```bash
 VIBE_ACP_LIVE_CWD=/path/to/a/trusted/dir npm run test:live
 ```
 
-It verifies the three load-bearing facts from the plan: version handshake, streamed trivial turn with usage, and a file-writing turn that actually writes the file.
+It checks the three facts that the design depends on: the version handshake, a streamed short turn with usage, and a turn that really writes a file.
 
 ### Layout
 
 ```
-index.ts            Plugin entry: registers the vibe + vibe_budget tools, permission bridge, cleanup
-src/protocol.ts     ACP surface: methods, payload types, version gate, rejection type
-src/acp-client.ts   JSON-RPC client over stdio: spawn, handshake, sessions, cancel, silence, frame cap
-src/pool.ts         Warm process pool: LRU, refcount, idle teardown, pid registry, safe orphan sweep
-src/vibe.ts         Turn orchestration: streaming, progress, permission policy, result
-src/budget.ts       Read the monthly Vibe allowance through Vibe's own billing stack
-scripts/vibe-budget.py  One-line JSON reader that runs inside Vibe's venv
-test/fake-agent.mjs  Scripted ACP agent for the offline suite (incl. the no-title wire shape)
-test/vibe.test.ts    Test matrix + permission-flow + unit checks
-test/budget.test.ts  Budget reader + formatter checks (offline, stubbed interpreter)
-test/orphan-sweep.test.ts  Reaps a real dead-server vibe-acp, spares a recycled pid
-test/live-smoke.ts   Live checks against real vibe-acp
+index.ts                     Plugin entry: provider, integration, vibe + vibe_budget tools, cleanup
+src/protocol.ts              ACP surface: methods, payload types, version gate, rejection type
+src/acp-client.ts            JSON-RPC client over stdio: spawn, handshake, sessions, cancel, silence, frame cap
+src/pool.ts                  Warm process pool for the tool: LRU, refcount, idle teardown, pid registry, orphan sweep
+src/vibe.ts                  Tool turns: streaming, progress, permission policy, result
+src/budget.ts                Read the monthly Vibe allowance through Vibe's own billing stack
+src/provider/sessions.ts     Provider sessions: one vibe-acp per OpenCode session, turns, persistence, fencing
+src/provider/permission.ts   Map Vibe's permission requests to OpenCode actions
+src/provider/catalog.ts      Model discovery
+src/provider/gate.ts         Allowance gate before the first prompt
+src/provider/mcp-server.ts   Loopback MCP server that offers OpenCode's tools to Vibe
+src/provider/tool-bridge.ts  Which OpenCode tools are offered, and how a call runs
+src/provider/subagents.ts    Read Vibe subagent transcripts from Vibe's session store
+src/provider/*.ts            Conversion, prompt rendering, limits, locate, redaction, routing, config
+scripts/vibe-budget.py       One-line JSON reader that runs inside Vibe's venv
+test/fake-agent.mjs          Scripted ACP agent for the tool tests (incl. the no-title wire shape)
+test/fake/provider-agent.mjs Scripted ACP agent for the provider tests
+test/*.test.ts               Tool, client, budget, gate and orphan-sweep tests
+test/provider/*.test.ts      Provider tests
+test/live-smoke.ts           Live checks against real vibe-acp
 ```
-
-## Metering
-
-According to Mistral support, a session served by `vibe-acp` keeps drawing from the Vibe allowance after 1 December 2026, no matter which editor launched it: what counts is that Vibe is the agent, not the ACP client name the editor declares. Headless `vibe -p` counts the same way. Only a tool that calls the models with your Vibe key directly moves to the API allowance.
-
-The classification happens server-side, so keep a cheap monthly cross-check: one sized turn after the reset, compared against both balances. This plugin's `metadata.usage` supplies the token counts that check needs.
