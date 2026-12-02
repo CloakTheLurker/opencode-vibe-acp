@@ -18,6 +18,7 @@ import {
 export { VibeAcpError };
 import { decideAllowance, requireIdentity, AllowanceRefused, type AccountAnswer, type IdentityAnswer } from "./provider/gate.ts";
 import type { VibeAgentPool, VibeMode, VibePermission } from "./pool.ts";
+import { condenseHtmlError } from "./provider/redact.ts";
 
 /** How this client answers Vibe's tool-permission requests. */
 export const VIBE_PERMISSIONS: readonly VibePermission[] = ["deny", "ask", "approve"];
@@ -837,7 +838,12 @@ export function explainTurnError(
         "its partial work may exist. Raise timeoutSeconds or split the task into smaller steps.",
     );
   }
-  const message = error instanceof Error ? error.message : String(error);
+  const raw = error instanceof Error ? error.message : String(error);
+  // An HTML error page is a server outage or refusal, never one of the cases the
+  // hints below explain, and its title ("404 Not Found") would trip them.
+  const condensed = condenseHtmlError(raw);
+  if (condensed !== raw) return new VibeAcpError(condensed);
+  const message = raw;
   // The agent's own "budget exhausted" answer: make it actionable — point at
   // the vibe_budget tool (plan, % used, reset date, pay-as-you-go) rather than
   // leaving the model guessing whether to retry, split, or wait.
