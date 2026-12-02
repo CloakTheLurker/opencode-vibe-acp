@@ -1195,8 +1195,10 @@ export class Sessions {
   /**
    * One ask, relayed to OpenCode's own actions and asserted through the public Effect
    * entry, with the session's effective agent. Anything unmapped or mismatched is
-   * answered cancelled; a granted request is `allow_once`, a denied one is
-   * `reject_once`, and a plain rejection also stops the step.
+   * answered cancelled; a granted request is `allow_once`. A denial (a `Tool.Error`:
+   * a deny rule, or a rejection with feedback) is answered `reject_once`, fences the
+   * turn, and surfaces its reason as text so the model reads why it was refused; a
+   * plain rejection is answered `reject_once` and stops the step with no reason.
    */
   private async permission(entry: Entry, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
     const live = entry.live;
@@ -1223,10 +1225,26 @@ export class Sessions {
     }));
     const outcome = await decide(this.options.assert, asserts, live.fibers);
     if (outcome === "interrupted" || live.fenced.value) return { outcome: "cancelled" };
-    if (outcome === "rejected") {
+    if (typeof outcome === "object") {
+      // A deny rule or a rejection with feedback: it must end the turn carrying
+      // its reason, not be a blind `reject_once` the model never reads. Surface
+      // the reason as text (like the restart notice) before the fence stops the
+      // turn, and fence the same way a plain rejection does.
+      const reason =
+        outcome.reason.trim().length > 0
+          ? outcome.reason
+          : `the host's policy refused it for ${mapping.tool}`;
+      live.emit({
+        type: "text",
+        text: `The user rejected Vibe's request to run "${mapping.tool}": ${sanitize(reason, 300)}. This action is denied; the turn is ending.`,
+      });
+      void this.fence(live, `denied ${mapping.tool}`);
+    } else if (outcome === "rejected") {
+      // A plain rejection ends the step, with no reason to surface.
       void this.fence(live, `rejected ${mapping.tool}`);
     }
-    this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome });
+    const key = typeof outcome === "object" ? "denied" : outcome;
+    this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome: key });
     const answered = answer(request.options ?? [], outcome);
     return answered === "cancelled" ? { outcome: "cancelled" } : { outcome: "selected", optionId: answered.optionId };
   }

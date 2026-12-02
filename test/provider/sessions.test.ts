@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { Effect } from "effect";
 
 import { VibeLanguageModel } from "../../src/provider/language-model.ts";
 import { register, retire } from "../../src/provider/router.ts";
@@ -2107,3 +2108,59 @@ function readPidFile(path: string): number | undefined {
   }
   return raw.length > 0 ? Number(raw) : undefined;
 }
+
+// ---------------------------------------------------------------------------
+// the relay's typed denial (P2-4)
+// ---------------------------------------------------------------------------
+//
+// The provider path relays one Vibe ask to the public Effect assertion and must
+// keep the typed denial distinct from a plain rejection. A deny rule or a
+// rejection with feedback arrives as a `Tool.Error` CARRYING THE REASON; the
+// turn must end carrying it, not as a blind `reject_once` the model never reads.
+
+const askCall = { call: { id: "c1", tool: "bash", input: { command: "npm test" } } };
+const askPermission = { permission: { id: "c1" } };
+
+/** The option id the fake was answered with for one call, or the ACP outcome. */
+function answerOptionId(h: Harness, id: string): string | undefined {
+  const entry = h.entries("permission-answer").find((candidate) => candidate.id === id);
+  if (!entry) return undefined;
+  const outcome = (entry.answer as { outcome?: { optionId?: string; outcome?: string } }).outcome;
+  return outcome?.optionId ?? outcome?.outcome;
+}
+
+test("a deny rule / rejection with feedback fences the turn and carries the reason to the model", async () => {
+  // OpenCode's contract: a deny rule or a rejection with feedback fails the
+  // assertion with a Tool.Error whose message is the reason. The provider path
+  // used to reduce that to the string "denied" and drop the reason; the turn now
+  // must fence AND surface the reason as text so the model reads why it stopped.
+  const toolError: import("../../src/provider/permission.ts").Assert = () =>
+    Effect.fail(Object.assign(new Error("no — do not write to prod, use staging"), { name: "Tool.Error" }));
+  const h = harness(
+    { turns: [[askCall, askPermission, { afterMs: 5_000 }, { text: "done" }]] },
+    { assert: toolError, cancelSettleMs: 300 },
+  );
+  const result = await h.settle({ prompt: userPrompt("run the tests") });
+  assert.equal(answerOptionId(h, "c1"), "reject_once", "the request is answered reject_once");
+  assert.ok(h.events.some((entry) => entry.event === "turn.fenced"), "the turn is fenced, not left to limp on");
+  assert.match(text(result.parts), /do not write to prod, use staging/, "the reason reached the model-facing text");
+  // A decision the host just made is a normal stop for the host, not a provider failure.
+  assert.equal(finish(result.parts)?.finishReason.unified, "stop");
+  await h.dispose();
+});
+
+test("a plain rejection (no feedback) answers reject_once without fencing or a reason", async () => {
+  // A failure that is NOT a Tool.Error carries no reason: it is a one-request
+  // reject_once, and the turn is NOT fenced — Vibe takes a different approach.
+  const plain: import("../../src/provider/permission.ts").Assert = () =>
+    Effect.fail(new Error("the user rejected the request"));
+  const h = harness({ turns: [[askCall, askPermission, { text: "done" }]] }, { assert: plain });
+  const result = await h.settle({ prompt: userPrompt("run the tests") });
+  assert.equal(answerOptionId(h, "c1"), "reject_once", "the request is answered reject_once");
+  assert.ok(!h.events.some((entry) => entry.event === "turn.fenced"), "no reason to surface, so no fence");
+  // No host-side denial text (the "user rejected ... reason" notice) reaches the
+  // model: Vibe's own refusal message is its, not this host's reason.
+  assert.doesNotMatch(text(result.parts), /rejected Vibe's request/, "no denial reason leaks into the model's text");
+  assert.equal(finish(result.parts)?.finishReason.raw, "end_turn", "the turn continues and completes");
+  await h.dispose();
+});

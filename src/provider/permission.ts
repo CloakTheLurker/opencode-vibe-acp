@@ -23,7 +23,7 @@
 // types.
 
 import { dirname, isAbsolute, relative, resolve } from "node:path";
-import { Cause, Effect, Exit, Fiber } from "effect";
+import { Cause, Effect, Exit, Fiber, Option } from "effect";
 import type { AcpPermissionOption, AcpPermissionRequest } from "../protocol.ts";
 
 /** The tool calls announced in the stream, by ACP call id. */
@@ -177,17 +177,34 @@ function external(globs: ReadonlyArray<string>): Check[] {
   return globs.map((glob) => ({ action: "external_directory", resources: [glob] }));
 }
 
-/** What one assertion, or a chain of them, decided. */
-export type Outcome = "allowed" | "denied" | "rejected" | "interrupted";
+/**
+ * What one assertion, or a chain of them, decided. The two denials differ: the
+ * `Tool.Error` one (a deny rule, or a rejection with feedback) carries the
+ * reason, so the session can stop the turn with it visible to the model; the
+ * plain one is a one-request `reject_once` with no reason and no fence.
+ */
+export type Outcome =
+  | "allowed"
+  | "denied"
+  | { outcome: "denied"; reason: string }
+  | "rejected"
+  | "interrupted";
+
+/** The `Tool.Error` name a deny rule or a rejection-with-feedback fails with. */
+const TOOL_ERROR = "Tool.Error";
 
 /**
  * Runs the checks in order as *one* session-owned fiber, so the whole chain — the
  * `external_directory` assertion and the action — is interrupted together by the
  * fence and its finalizers run exactly once, whichever way the fiber ends.
  *
- * A typed failure is a denied request (a rule, or a rejection with feedback); a
- * defect is OpenCode's plain rejection, which ends the step; an interrupt means
- * the turn was fenced while the assertion was pending.
+ * A failure carrying a `Tool.Error` (matched by name) is a denial with a reason —
+ * a deny rule, or a rejection with feedback — and the error's message is carried
+ * back so the turn can be stopped with the reason visible to the model. Any
+ * other *typed* failure (a fail that is not a `Tool.Error`) is a plain denial, a
+ * one-request `reject_once` with no reason; a *die* is OpenCode's plain
+ * rejection, which ends the step; an interrupt means the turn was fenced while
+ * the assertion was pending.
  *
  * The fiber is registered in the session's own set before it is awaited and
  * removed when this call returns — only the completing fiber leaves the set, so
@@ -208,6 +225,16 @@ export async function decide(
     if (Exit.isSuccess(exit)) return "allowed";
     if (Cause.hasInterrupts(exit.cause)) return "interrupted";
     if (Cause.hasDies(exit.cause)) return "rejected";
+    const error = Option.getOrNull(Cause.findErrorOption(exit.cause));
+    if (error instanceof Error && error.name === TOOL_ERROR) {
+      // Deny rule or rejection with feedback: the reason must survive back to
+      // the session, which stops the turn carrying it. Match by class name, not
+      // the SDK's own instanceof, because the server and the plugin load their
+      // own copies (the same check vibe.ts applies to the tool path).
+      return { outcome: "denied", reason: error.message };
+    }
+    // A typed failure that is not a Tool.Error is a plain denial: a one-request
+    // reject_once, with no reason and no fence.
     return "denied";
   } finally {
     fibers.delete(fiber);
@@ -218,12 +245,22 @@ export async function decide(
  * The ACP answer for one outcome: the unique `allow_once` option, the unique
  * `reject_once` option, or a cancel when neither exists. No other option is ever
  * selected, so a permanent, session-scoped or path-scoped grant cannot be issued.
+ * Both denials (a `Tool.Error`) and a plain rejection are a one-request
+ * `reject_once`; the denial's reason is not carried here — the session surfaces
+ * it as text and fences the turn (see `sessions.ts`).
  */
 export function answer(
   options: AcpPermissionOption[],
   outcome: Outcome,
 ): { optionId: string } | "cancelled" {
-  const wanted = outcome === "allowed" ? "allow_once" : outcome === "interrupted" ? undefined : "reject_once";
+  const wanted =
+    typeof outcome === "string"
+      ? outcome === "allowed"
+        ? "allow_once"
+        : outcome === "interrupted"
+          ? undefined
+          : "reject_once"
+      : "reject_once";
   if (wanted === undefined) return "cancelled";
   const matching = options.filter((option) => option.optionId === wanted);
   const only = matching.length === 1 ? matching[0] : undefined;
