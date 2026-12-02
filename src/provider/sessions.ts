@@ -97,6 +97,11 @@ export interface Launcher {
   readonly teardownMs?: number;
   /** Teardown seam: withholds the child's exit until the holder releases it (tests only). */
   readonly holdChildExit?: (release: () => void) => void;
+  /**
+   * The child's default deadline for a control request (tests only). A prompt never
+   * uses it: a turn runs until it ends, the user stops it, or the child dies.
+   */
+  readonly requestTimeoutMs?: number;
 }
 
 export interface SessionOptions {
@@ -121,6 +126,8 @@ export interface SessionOptions {
 
 /** How long `session/cancel` gets before the tree is retired. */
 const CANCEL_SETTLE_MS = 5_000;
+/** How often a prompt refused for a still-running turn is re-sent after the cancel. */
+const ORPHAN_RETRY_MS = 200;
 
 /**
  * The updates Vibe emits only after it has taken a prompt (§3.1). Anything absent
@@ -788,7 +795,15 @@ export class Sessions {
    * the session for good (§3.1): a child killed mid-turn leaves Vibe's own turn
    * running, and every later prompt is refused with the stale-turn message. Nothing of
    * such a prompt was admitted, so cancelling the turn nobody is waiting for and
-   * sending the identical prompt once is safe. Exactly one retry.
+   * sending the identical prompt again is safe. The cancel is sent once; Vibe needs a
+   * moment to wind the old turn down, so the prompt is re-sent while Vibe keeps
+   * refusing it that way, within the cancel-settle budget.
+   *
+   * The prompt carries no deadline of its own. A provider turn is a whole agent run
+   * (a build, a test suite), and the client's default request deadline would cut it
+   * off client-side while Vibe went on working (and kept the session busy for the
+   * next turn). What ends a turn is Vibe's answer, the user's stop (which fences it),
+   * or the child's exit.
    */
   private async dispatch(
     client: AcpClient,
@@ -797,14 +812,25 @@ export class Sessions {
     prompt: ReadonlyArray<AcpPromptBlock>,
     live: Live,
   ): Promise<AcpPromptResult> {
+    const send = () => client.promptBlocks(sessionId, [...prompt], { timeoutMs: 0 });
     try {
-      return await client.promptBlocks(sessionId, [...prompt]);
+      return await send();
     } catch (error) {
       if (live.fenced.value || !turnStillRunning(error)) throw error;
       this.note("turn.orphaned", { sessionID: entry.sessionID });
       client.cancel(sessionId);
-      if (live.fenced.value) throw error;
-      return await client.promptBlocks(sessionId, [...prompt]);
+      const deadline = Date.now() + (this.options.cancelSettleMs ?? CANCEL_SETTLE_MS);
+      let last: unknown = error;
+      for (;;) {
+        if (live.fenced.value) throw last;
+        try {
+          return await send();
+        } catch (retry) {
+          last = retry;
+          if (live.fenced.value || !turnStillRunning(retry) || Date.now() >= deadline) throw retry;
+        }
+        await new Promise((resolve) => setTimeout(resolve, ORPHAN_RETRY_MS));
+      }
     }
   }
 
@@ -835,6 +861,7 @@ export class Sessions {
       env: launcher.env,
       ...(launcher.teardownMs === undefined ? {} : { teardownMs: launcher.teardownMs }),
       ...(launcher.holdChildExit === undefined ? {} : { holdChildExit: launcher.holdChildExit }),
+      ...(launcher.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: launcher.requestTimeoutMs }),
       detached: true,
       onSessionUpdate: (sessionId, update) => this.update(entry, sessionId, update as unknown as Record<string, unknown>),
       onPermissionRequest: (request) => this.permission(entry, request),

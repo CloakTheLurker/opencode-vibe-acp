@@ -107,6 +107,8 @@ export interface HarnessOptions {
   readonly teardownMs?: number;
   /** Teardown seam: withholds the child's exit until the holder releases it (tests only). */
   readonly holdChildExit?: (release: () => void) => void;
+  /** The child's default control-request deadline. */
+  readonly requestTimeoutMs?: number;
 }
 
 export interface Harness {
@@ -165,6 +167,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       env,
       ...(options.teardownMs === undefined ? {} : { teardownMs: options.teardownMs }),
       ...(options.holdChildExit === undefined ? {} : { holdChildExit: options.holdChildExit }),
+      ...(options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: options.requestTimeoutMs }),
     },
     store: storage,
     assert: options.assert ?? allowing(assertions),

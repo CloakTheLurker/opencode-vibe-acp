@@ -289,6 +289,75 @@ test("a turn Vibe still calls running is cancelled and the same prompt sent once
   await h.dispose();
 });
 
+test("a stale turn Vibe takes a moment to wind down is retried until it lets go", async () => {
+  // Live Vibe 3.1.5: the cancel is a notification, and the old turn is still
+  // winding down when the retry arrives, so the first retry is refused the same
+  // way. Every refusal of that kind admitted nothing, so the same prompt is sent
+  // again (one cancel) until Vibe takes it.
+  const h = harness(
+    {
+      turns: [
+        [{ text: "a" }],
+        [{ failPrompt: "A turn is already running", failCode: -32603 }],
+        [{ failPrompt: "A turn is already running", failCode: -32603 }],
+        [{ failPrompt: "A turn is already running", failCode: -32603 }],
+        [{ text: "b" }],
+      ],
+      silent: true,
+    },
+    { storage: new MemoryStorage() },
+  );
+  await h.drive({ prompt: userPrompt("one") });
+  const second = await h.settle({ prompt: conversation("one", "two") });
+  assert.equal(second.error, undefined);
+  assert.equal(text(second.parts), "b");
+  assert.equal(h.entries("cancel").length, 1);
+  assert.equal(h.prompts().length, 5);
+  assert.ok(h.prompts().slice(2).every((prompt) => prompt === h.prompts()[1]));
+  assert.equal(h.events.filter((event) => event.event === "turn.orphaned").length, 1);
+  await h.dispose();
+});
+
+test("a stale turn that never lets go fails after the cancel-settle budget", async () => {
+  const refuse = { failPrompt: "A turn is already running", failCode: -32603 };
+  const h = harness(
+    { turns: [[{ text: "a" }], ...Array.from({ length: 40 }, () => [refuse])], silent: true },
+    { storage: new MemoryStorage(), cancelSettleMs: 600 },
+  );
+  await h.drive({ prompt: userPrompt("one") });
+  const second = await h.settle({ prompt: conversation("one", "two") });
+  assert.match(String((second.error as Error | undefined)?.message), /already running/i);
+  assert.equal(h.entries("cancel").length, 1);
+  // Bounded: a 600 ms budget at a 200 ms cadence is a handful of retries, not 40.
+  assert.ok(h.prompts().length <= 8, `retried ${h.prompts().length - 2} times`);
+  await h.dispose();
+});
+
+test("a turn longer than the client's request deadline runs to its end", async () => {
+  // Live Vibe 3.1.5: a provider turn that wrote a file and then kept working was cut
+  // off client-side by the 30 s default request deadline ("session/prompt did not
+  // answer within 21s", after the ask's pause), while Vibe kept running and refused
+  // the next turn. A prompt carries no deadline: Vibe's answer, the user's stop or
+  // the child's exit ends it.
+  const h = harness(
+    {
+      turns: [
+        [
+          { call: { id: "c1", tool: "bash", input: { command: "npm test" } } },
+          { permission: { id: "c1" } },
+          { afterMs: 1_500 },
+          { text: "done" },
+        ],
+      ],
+    },
+    { requestTimeoutMs: 1_000 },
+  );
+  const result = await h.settle({ prompt: userPrompt("run the tests") });
+  assert.equal(result.error, undefined);
+  assert.equal(text(result.parts), "done");
+  await h.dispose();
+});
+
 // ---------------------------------------------------------------------------
 // A6 persistence
 // ---------------------------------------------------------------------------
