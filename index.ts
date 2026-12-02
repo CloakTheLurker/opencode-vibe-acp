@@ -188,15 +188,17 @@ export default Plugin.define({
             signal: discovery.signal,
           }),
         );
-        if (discovered.models.length === 0) return;
-        if (JSON.stringify([discovered.models, discovered.image]) === JSON.stringify([catalog, image])) return;
-        catalog = [...discovered.models];
-        image = discovered.image;
-        yield* ctx.storage.set(
-          STORAGE_CATALOG,
-          { models: discovered.models, image: discovered.image, fetched: Date.now(), v: CATALOG_VERSION } as never,
-        );
-        yield* ctx.provider.reload();
+        // A successful discovery ALWAYS rewrites the cache with a fresh
+        // `fetched`, even when the content is unchanged: without that, a cache
+        // past the TTL whose content never changes would re-discover on every
+        // activation, forever. Only a CONTENT change republishes the catalogue,
+        // so the provider reloads then — a timestamp refresh publishes nothing.
+        const update = catalogUpdate(discovered, { models: catalog, image }, Date.now());
+        if (!update) return;
+        catalog = [...update.entry.models];
+        image = update.entry.image;
+        yield* ctx.storage.set(STORAGE_CATALOG, update.entry as never);
+        if (update.reload) yield* ctx.provider.reload();
       }).pipe(Effect.catchCause(() => Effect.void));
       // Only a missing or stale cache is refreshed; a fresh one is served as is.
       if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) yield* Effect.forkScoped(refresh);
@@ -305,6 +307,31 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
       ...(effort === undefined ? {} : { thinking: effort }),
     },
   } as never;
+}
+
+/**
+ * What a successful discovery publishes to the catalogue cache, and whether the
+ * provider must republish its models. The cache ALWAYS gets a fresh `fetched`
+ * (the argument) so a stale, content-unchanged catalogue stops re-discovering
+ * on every activation; `reload` is true only when the content actually changed,
+ * because that is the only case where the published models differ from what the
+ * provider already serves. An empty discovery publishes nothing (`undefined`):
+ * it is not a catalogue, and re-discovery is what proves one.
+ */
+export function catalogUpdate(
+  discovery: Discovery,
+  current: { models: readonly CatalogModel[]; image: boolean },
+  now: number,
+  version: number = CATALOG_VERSION,
+): { entry: CatalogCache & { image: boolean }; reload: boolean } | undefined {
+  if (!Array.isArray(discovery.models) || discovery.models.length === 0) return undefined;
+  const entry: CatalogCache & { image: boolean } = {
+    models: [...discovery.models],
+    image: discovery.image,
+    fetched: now,
+    v: version,
+  };
+  return { entry, reload: JSON.stringify([discovery.models, discovery.image]) !== JSON.stringify([current.models, current.image]) };
 }
 
 async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
@@ -562,15 +589,19 @@ function vibeBudgetTool(command: string | undefined) {
  *
  * The mapped action is custom (`vibe`) with a resource built from Vibe's action
  * title, because Vibe's permission model does not line up with OpenCode's
- * `bash`/`edit` rules. The title is agent-controlled and is made LITERAL
- * (wildcard characters stripped, backslashes normalized — the same way OpenCode's
- * matcher reads it) before it becomes the resource: OpenCode's saved allow-rules
- * are pattern-matched, and Vibe's own labels legitimately carry wildcards ("npm
- * test *"). Without this, an attacker-influenced title could save a grant wider
- * than what the user approved. Unmatched rules resolve to `ask`, so the prompt UI
- * still works. "Always" saves that (literal) pattern as a durable project rule on
- * the OpenCode side; the Vibe grant the bridge selects is the session-scoped one,
- * never the permanent variant that rewrites `~/.vibe/config.toml`.
+ * `bash`/`edit` rules. The title is agent-controlled, so the resource must
+ * encode it losslessly and wildcard-free. OpenCode's saved allow-rules are
+ * pattern-matched against the resource, and "always" saves that resource as a
+ * durable project rule on the OpenCode side: two distinct actions that ever
+ * share a resource would let one "always" pre-approve the other, and any
+ * wildcard left in the resource would let the saved rule widen past what the
+ * user approved. base64url satisfies both: it is injective (distinct titles
+ * give distinct resources, so nothing collides) and its alphabet (`A-Za-z0-9_-`)
+ * carries no OpenCode wildcard (`*`/`?`) or slash, so a saved rule can never
+ * match more than the exact action approved. Unmatched rules resolve to `ask`,
+ * so the prompt UI still works. The Vibe grant the bridge selects is the
+ * session-scoped one, never the permanent variant that rewrites
+ * `~/.vibe/config.toml`.
  *
  * A rejection *with feedback* (a deny rule, or the user typing a reason) rejects
  * `assert` with a `Tool.Error`; that is rethrown so the run ends and the model
@@ -578,20 +609,16 @@ function vibeBudgetTool(command: string | undefined) {
  * and lets Vibe take a different approach.
  */
 export function vibeResource(title: string): string {
-  // Literalize: OpenCode's matcher (Wildcard.match) normalizes backslashes to
-  // slashes BEFORE matching, treats `*` (zero or more, incl. `/`) and `?`
-  // (exactly one) as whole-value wildcards, and every other character
-  // literally. Do the same normalization and strip the wildcards, so a saved
-  // rule matches exactly the canonical string the user saw — never a
-  // backslash variant, never a wildcard expansion. Vibe's own labels
-  // legitimately carry wildcards ("npm test *"); an attacker-influenced title
-  // must not be able to save a grant wider than what was approved.
-  const literal = title.replaceAll("\\", "/").replace(/[*?]/g, "").trim();
-  // A title of pure wildcards (or backslashes) would leave an empty literal;
-  // falling back to the raw title would save a match-everything rule, so use a
-  // placeholder that matches nothing — such an action is always asked
-  // about, never pre-approved.
-  return `vibe: ${literal || "(unnamed action)"}`;
+  // Losslessly encode the FULL title (decidePermission bounded it at
+  // RESOURCE_TITLE_LIMIT) and base64url-encode it: injective, so two distinct
+  // titles always yield distinct resources — the old wildcard-strip was not
+  // ("bash: git status" and "bash: git status ?" both stripped to one string),
+  // and wildcard-free, so a saved rule can never widen. The `=` padding is
+  // dropped (base64url's alphabet is otherwise `[A-Za-z0-9_-]`, no `*`/`?`/`/`),
+  // and dropping it stays injective. The stable `vibe:` prefix keeps the resource
+  // reading as a vibe action.
+  const encoded = Buffer.from(title, "utf8").toString("base64url").replace(/=+$/, "");
+  return `vibe:${encoded}`;
 }
 
 // Exported for the test suite (a fake ctx exercises the assert contract and
