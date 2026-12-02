@@ -265,7 +265,9 @@ export class VibeAgentPool {
   constructor(options: PoolOptions) {
     this.options = options;
     this.registryFile = options.ephemeral ? "" : registryFileFor();
-    if (!options.ephemeral) {
+    // Not on Windows: there is no `ps` to prove a recorded pid is still `vibe-acp`,
+    // and a child held in a Job Object dies with the server that held the handle.
+    if (!options.ephemeral && process.platform !== "win32") {
       // Async and after the first tick: the sweep shells out to `ps` per stale
       // row, and a server startup must not stall on it. Best-effort
       // bookkeeping must never crash the server either.

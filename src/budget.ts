@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readlinkSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import pathModule, { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -36,8 +36,10 @@ export interface VibeBudget {
  *      `vibe-acp` name,
  *   4. the default uv tools location under $HOME.
  */
-export function resolveVibePython(command?: string): string | undefined {
-  if (process.env.VIBE_PYTHON?.trim()) return process.env.VIBE_PYTHON.trim();
+export function resolveVibePython(command?: string, options: WindowsLookup = {}): string | undefined {
+  const env = options.env ?? process.env;
+  if (env.VIBE_PYTHON?.trim()) return env.VIBE_PYTHON.trim();
+  if ((options.platform ?? process.platform) === "win32") return resolveWindowsPython(command, env, options.exists ?? existsSync);
 
   const configured = command?.trim() || process.env.VIBE_ACP_BIN?.trim();
   const names = configured && configured !== "vibe-acp" ? [configured, "vibe-acp"] : ["vibe-acp"];
@@ -46,6 +48,46 @@ export function resolveVibePython(command?: string): string | undefined {
     if (found) return found;
   }
   return undefined;
+}
+
+/** What the Windows lookup reads, injectable so it can be tested on any platform. */
+export interface WindowsLookup {
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly exists?: (path: string) => boolean;
+}
+
+/**
+ * Windows: `uv` installs a tool as a venv whose interpreter is
+ * `<tool dir>\mistral-vibe\Scripts\python.exe`, and puts a launcher `.exe` (not a
+ * symlink) on `PATH`, so the interpreter cannot be found by following the
+ * launcher. Order: a `python.exe` beside a configured absolute `command`, one
+ * beside a `vibe-acp.exe` on `PATH` (a venv's own `Scripts` directory), then the
+ * uv tool directories: `UV_TOOL_DIR`, `%APPDATA%\uv\data\tools`, and
+ * `~\.local\share\uv\tools`.
+ */
+function resolveWindowsPython(
+  command: string | undefined,
+  env: NodeJS.ProcessEnv,
+  exists: (path: string) => boolean,
+): string | undefined {
+  const { win32 } = pathModule;
+  const candidates: string[] = [];
+  const configured = command?.trim() || env.VIBE_ACP_BIN?.trim();
+  if (configured && win32.isAbsolute(configured)) candidates.push(win32.join(win32.dirname(configured), "python.exe"));
+  for (const dir of (env.PATH ?? env.Path ?? env.path ?? "").split(";")) {
+    if (!dir || !win32.isAbsolute(dir)) continue;
+    if (exists(win32.join(dir, "vibe-acp.exe"))) candidates.push(win32.join(dir, "python.exe"));
+  }
+  const roots = [
+    env.UV_TOOL_DIR,
+    env.APPDATA ? win32.join(env.APPDATA, "uv", "data", "tools") : undefined,
+    env.USERPROFILE ? win32.join(env.USERPROFILE, ".local", "share", "uv", "tools") : undefined,
+  ];
+  for (const root of roots) {
+    if (root && win32.isAbsolute(root)) candidates.push(win32.join(root, "mistral-vibe", "Scripts", "python.exe"));
+  }
+  return candidates.find((candidate) => exists(candidate));
 }
 
 function resolveVibePythonForBinary(binary: string): string | undefined {
