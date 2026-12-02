@@ -60,6 +60,8 @@
 //   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
 //   { "failPrompt": "message", "failCode": -32603 }  // answer the in-flight prompt with
 //                                  // an error carrying that code (default -32000)
+//   { "spawn": { "id": "c1", "agent": "generic", "task": "...", "child": "child-abc12345" } }
+//                                  // a subagent started with `agents.spawn`
 //   { "mcpCall": { "id": "c1", "tool": "zotero_search", "input": { ... }, "ask": false } }
 //                                  // a call to the session's MCP server, as Vibe makes it
 //   { "spawnDescendant": "pid-file" }  // start a grandchild that outlives this one
@@ -306,6 +308,30 @@ async function runSteps(steps, sessionId, promptId) {
             : { content: [{ type: "content", content: { type: "text", text: call.text } }] }),
           ...(call.rawOutput === undefined ? {} : { rawOutput: call.rawOutput }),
           _meta: { tool_name: call.tool },
+        },
+        sessionId,
+      );
+      continue;
+    }
+    if (step.spawn) {
+      // Vibe 3.1.5's `agents.spawn`: announced in progress, then completed at once
+      // with the child session id; the child runs on in the background.
+      const spawn = step.spawn;
+      const meta = { tool_name: "agents.spawn", effect_kind: "subagent", agent: spawn.agent, task: spawn.task };
+      const rawInput = { task: spawn.task, agent: spawn.agent };
+      update(
+        { sessionUpdate: "tool_call", toolCallId: spawn.id, title: `Starting ${spawn.agent}`, kind: "think", status: "in_progress", rawInput, _meta: meta },
+        sessionId,
+      );
+      update(
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: spawn.id,
+          kind: "think",
+          status: "completed",
+          content: [{ type: "content", content: { type: "text", text: `Started ${spawn.agent}` } }],
+          rawInput,
+          _meta: { ...meta, child_session_id: spawn.child },
         },
         sessionId,
       );

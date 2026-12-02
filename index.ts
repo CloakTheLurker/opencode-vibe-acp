@@ -38,7 +38,7 @@ import {
   STORAGE_CATALOG,
   STORAGE_CONNECTED,
 } from "./src/provider/config.ts";
-import { Sessions, type Bridge, type DirectorySource, type SessionStore } from "./src/provider/sessions.ts";
+import { Sessions, type Bridge, type Children, type DirectorySource, type SessionStore } from "./src/provider/sessions.ts";
 import { McpServer } from "./src/provider/mcp-server.ts";
 import { offer, type HostTool } from "./src/provider/tool-bridge.ts";
 import { discover, strongest, type CatalogModel, type Discovery } from "./src/provider/catalog.ts";
@@ -127,8 +127,29 @@ export default Plugin.define({
           Effect.catchCause(() => Effect.void),
         ),
       );
+      // Vibe's subagents, mirrored as child sessions of the session that spawned them.
+      const children: Children = {
+        create: async (input) => {
+          const created = await Effect.runPromise(
+            ctx.session.create({
+              parentID: input.parentSessionID,
+              title: input.title,
+              agent: input.agent,
+              model: { providerID: PROVIDER_ID, id: input.model },
+              location: { directory: input.directory },
+            } as never),
+          );
+          const id = (created as { id?: unknown }).id;
+          if (typeof id !== "string") throw new Error("vibe: the host created a child session without an id");
+          return id;
+        },
+        prompt: async (sessionID, text) => {
+          await Effect.runPromise(ctx.session.prompt({ sessionID, text } as never));
+        },
+      };
       const sessions = new Sessions({
         bridge,
+        children,
         launcher: { binary, ...(args ? { args } : {}), env },
         store,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
