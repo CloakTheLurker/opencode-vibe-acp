@@ -12,6 +12,12 @@ import {
 } from "../src/budget.ts";
 import { VibeAcpError } from "../src/vibe.ts";
 
+
+// The POSIX interpreter lookup (symlinks into `bin/python`) and the fake
+// interpreter (an extension-less shebang script) do not exist on Windows; the
+// Windows lookup has its own tests in windows.test.ts.
+const POSIX_ONLY = { skip: process.platform === "win32" ? "POSIX interpreter layout" : false };
+
 test("budgetFacingText: formats a full readout", () => {
   const budget: VibeBudget = {
     plan: "EDU",
@@ -47,7 +53,7 @@ test("budgetFacingText: partial payg fields still render", () => {
   );
 });
 
-test("resolveVibePython: finds the venv next to a PATH vibe-acp", () => {
+test("resolveVibePython: finds the venv next to a PATH vibe-acp", POSIX_ONLY, () => {
   const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
   try {
     // Fake a uv tool install layout: bin/vibe-acp -> (itself), bin/python.
@@ -72,7 +78,7 @@ test("resolveVibePython: finds the venv next to a PATH vibe-acp", () => {
   }
 });
 
-test("resolveVibePython: follows a vibe-acp symlink into the tool venv", () => {
+test("resolveVibePython: follows a vibe-acp symlink into the tool venv", POSIX_ONLY, () => {
   const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
   try {
     const toolBin = join(scratch, "uv-tools", "mistral-vibe", "bin");
@@ -98,7 +104,7 @@ test("resolveVibePython: follows a vibe-acp symlink into the tool venv", () => {
   }
 });
 
-test("resolveVibePython: VIBE_PYTHON wins over PATH", () => {
+test("resolveVibePython: VIBE_PYTHON wins over PATH", POSIX_ONLY, () => {
   const savedOverride = process.env.VIBE_PYTHON;
   process.env.VIBE_PYTHON = "/opt/custom/python3.12";
   try {
@@ -109,7 +115,7 @@ test("resolveVibePython: VIBE_PYTHON wins over PATH", () => {
   }
 });
 
-test("resolveVibePython: no install, no override -> undefined", () => {
+test("resolveVibePython: no install, no override -> undefined", POSIX_ONLY, () => {
   const savedPath = process.env.PATH;
   const savedOverride = process.env.VIBE_PYTHON;
   const savedHome = process.env.HOME;
@@ -126,7 +132,7 @@ test("resolveVibePython: no install, no override -> undefined", () => {
   }
 });
 
-test("readVibeBudget: a missing interpreter fails with the setup hint", async () => {
+test("readVibeBudget: a missing interpreter fails with the setup hint", POSIX_ONLY, async () => {
   const savedPath = process.env.PATH;
   const savedOverride = process.env.VIBE_PYTHON;
   const savedHome = process.env.HOME;
@@ -147,7 +153,7 @@ test("readVibeBudget: a missing interpreter fails with the setup hint", async ()
   }
 });
 
-test("readVibeBudget: parses the reader's JSON line", async () => {
+test("readVibeBudget: parses the reader's JSON line", POSIX_ONLY, async () => {
   // Point VIBE_PYTHON at a stub interpreter that emits the documented line.
   const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
   try {
@@ -176,7 +182,7 @@ test("readVibeBudget: parses the reader's JSON line", async () => {
   }
 });
 
-test("readVibeBudget: non-JSON output is a VibeAcpError", async () => {
+test("readVibeBudget: non-JSON output is a VibeAcpError", POSIX_ONLY, async () => {
   const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
   try {
     const stub = join(scratch, "python");
@@ -204,7 +210,7 @@ function mkdirBin(dir: string): void {
   mkdirSync(dir, { recursive: true });
 }
 
-test("resolveVibePython: a wrapper command falls back to the standard venv", () => {
+test("resolveVibePython: a wrapper command falls back to the standard venv", POSIX_ONLY, () => {
   // The plugin's `command` (or VIBE_ACP_BIN) may point at a wrapper without a
   // venv of its own. The interpreter lookup must then fall back to the plain
   // `vibe-acp` install rather than failing.
@@ -237,7 +243,7 @@ test("resolveVibePython: a wrapper command falls back to the standard venv", () 
   }
 });
 
-test("resolveVibePython: follows a multi-hop symlink chain", () => {
+test("resolveVibePython: follows a multi-hop symlink chain", POSIX_ONLY, () => {
   const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
   try {
     const toolBin = join(scratch, "uv-tools", "mistral-vibe", "bin");
@@ -267,7 +273,7 @@ test("resolveVibePython: follows a multi-hop symlink chain", () => {
   }
 });
 
-test("readVibeBudget: null billing fields do not crash the readout", async () => {
+test("readVibeBudget: null billing fields do not crash the readout", POSIX_ONLY, async () => {
   // The API can report a partial budget (nulls while provisioning). The
   // parser must drop them as "unknown" and the text must render what remains
   // instead of throwing on null.toFixed().
@@ -300,7 +306,7 @@ test("readVibeBudget: null billing fields do not crash the readout", async () =>
   }
 });
 
-test("readVibeBudget: an all-null budget degrades to an honest error line", async () => {
+test("readVibeBudget: an all-null budget degrades to an honest error line", POSIX_ONLY, async () => {
   const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
   try {
     const stub = join(scratch, "python");
@@ -324,7 +330,7 @@ test("readVibeBudget: an all-null budget degrades to an honest error line", asyn
   }
 });
 
-test("readVibeBudget: a crashed interpreter surfaces its stderr", async () => {
+test("readVibeBudget: a crashed interpreter surfaces its stderr", POSIX_ONLY, async () => {
   // A broken venv dies before main() runs: no stdout, traceback on stderr,
   // exit 1. The actionable part of that traceback must land in the error.
   const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
@@ -357,7 +363,7 @@ test("readVibeBudget: a crashed interpreter surfaces its stderr", async () => {
   }
 });
 
-test("readVibeBudget: missing payg fields omit the pay-as-you-go line", async () => {
+test("readVibeBudget: missing payg fields omit the pay-as-you-go line", POSIX_ONLY, async () => {
   const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
   try {
     const stub = join(scratch, "python");
@@ -382,7 +388,7 @@ test("readVibeBudget: missing payg fields omit the pay-as-you-go line", async ()
   }
 });
 
-test("readVibeBudget: a billing API failure line reads through", async () => {
+test("readVibeBudget: a billing API failure line reads through", POSIX_ONLY, async () => {
   const scratch = mkdtempSync(join(tmpdir(), "vibe-acp-budget-"));
   try {
     const stub = join(scratch, "python");
