@@ -62,7 +62,9 @@ import {
   transcript,
   type ImageBlock,
 } from "./prompt.ts";
-import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts";
+import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest, type Check } from "./permission.ts";
+import { TOOL_PREFIX, type McpHandler, type McpResult, type McpServerSpec } from "./mcp-server.ts";
+import { run as runTool, type Offered } from "./tool-bridge.ts";
 import { AllowanceRefused, decideAllowance, requireIdentity, type AccountAnswer, type IdentityAnswer } from "./gate.ts";
 import { readLimits, type Limits } from "./limits.ts";
 
@@ -104,8 +106,24 @@ export interface Launcher {
   readonly requestTimeoutMs?: number;
 }
 
+/** OpenCode's own tools, offered to Vibe over MCP (`tool-bridge.ts`). */
+export interface Bridge {
+  /** Opens one session's route; the handler is that session's. */
+  open(handler: McpHandler): Promise<{ readonly token: string; readonly spec: McpServerSpec }>;
+  close(token: string): void;
+  /** The tools offered right now, by OpenCode tool id. */
+  tools(): Promise<ReadonlyMap<string, Offered>>;
+  /**
+   * The assistant message a provider tool call was recorded under, once the host
+   * announced it; `undefined` when it does not arrive within `timeoutMs`.
+   */
+  messageOf(sessionID: string, callID: string, timeoutMs: number): Promise<string | undefined>;
+}
+
 export interface SessionOptions {
   readonly launcher: Launcher;
+  /** Hands OpenCode's own tools to Vibe; absent, Vibe has only its own. */
+  readonly bridge?: Bridge;
   readonly store: SessionStore;
   /** The public Effect assertion, `ctx.permission.assert`. */
   readonly assert: Assert;
@@ -153,6 +171,12 @@ export interface Seen {
 interface Call extends AnnouncedCall {
   consumed: boolean;
   settled: boolean;
+  /** The name the call is shown under: a bridged tool's own OpenCode id. */
+  display: string;
+  /** A bridged call whose permission ask the host already granted. */
+  approved?: boolean;
+  /** A bridged call an MCP request already took, so a second request cannot. */
+  claimed?: boolean;
 }
 
 /** What one in-flight turn holds. */
@@ -251,6 +275,8 @@ interface Entry {
    */
   pinned?: { readonly model: string; readonly thinking?: string };
   live?: Live;
+  /** This session's route to the tool bridge, opened with its first Vibe session. */
+  route?: Promise<{ readonly token: string; readonly spec: McpServerSpec } | undefined>;
 }
 
 /** What one turn sends: the seed of a new session, or the inputs not yet delivered. */
@@ -375,6 +401,7 @@ export class Sessions {
     if (!entry) return;
     if (entry.live) await this.fence(entry.live, reason);
     await this.retire(entry, "graceful");
+    await this.unroute(entry);
     if (this.entries.get(sessionID) === entry) this.entries.delete(sessionID);
   }
 
@@ -384,6 +411,7 @@ export class Sessions {
     const entries = [...this.entries.values()];
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)));
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")));
+    await Promise.all(entries.map((entry) => this.unroute(entry)));
     this.entries.clear();
     await Promise.allSettled([...this.pending]);
   }
@@ -888,8 +916,9 @@ export class Sessions {
       this.note("session.reused", { sessionID: entry.sessionID });
       return { sessionId: entry.vibeSessionId, configOptions: [...(entry.options ?? [])] };
     }
+    const servers = await this.servers(entry);
     if (entry.vibeSessionId === undefined) {
-      const created = await client.newSession(entry.cwd);
+      const created = await client.newSession(entry.cwd, {}, servers);
       entry.vibeSessionId = created.sessionId;
       entry.baseline = { input: 0, cached: 0, output: 0 };
       entry.messages = 0;
@@ -903,7 +932,7 @@ export class Sessions {
     entry.replayId = undefined;
     entry.pinned = undefined;
     try {
-      const loaded = await client.loadSession(sessionId, entry.cwd);
+      const loaded = await client.loadSession(sessionId, entry.cwd, {}, servers);
       entry.options = loaded.configOptions ?? [];
       if (entry.messages === undefined) entry.messages = entry.replayed?.length;
       this.note("session.loaded", { sessionID: entry.sessionID });
@@ -1179,15 +1208,24 @@ export class Sessions {
     let call = live.calls.get(id);
     if (!call) {
       if (tool === undefined || rawInput === undefined) return;
-      call = { id, tool, rawInput, consumed: false, settled: false };
+      // A bridged call is shown under the OpenCode tool's own name, so clients
+      // treat it like that tool (OpenChamber draws its pages and cards by name).
+      const display = tool.startsWith(TOOL_PREFIX) ? tool.slice(TOOL_PREFIX.length) : tool;
+      call = { id, tool, display, rawInput, consumed: false, settled: false };
       live.calls.set(id, call);
-      live.emit({ type: "tool-call", id, tool, input: rawInput });
+      live.emit({ type: "tool-call", id, tool: display, input: rawInput });
     }
     const status = typeof update.status === "string" ? update.status : undefined;
     if (call.settled || (status !== "completed" && status !== "failed")) return;
     call.settled = true;
     const failure = status === "failed";
-    live.emit({ type: "tool-result", id, tool: call.tool, text: resultText(update, failure), isError: failure });
+    live.emit({
+      type: "tool-result",
+      id,
+      tool: call.display,
+      text: resultText(update, failure, call.tool.startsWith(TOOL_PREFIX) ? call.tool : undefined),
+      isError: failure,
+    });
   }
 
   /** The finish of one turn: settle open calls as errors, then report per-turn usage. */
@@ -1200,7 +1238,7 @@ export class Sessions {
       live.emit({
         type: "tool-result",
         id: call.id,
-        tool: call.tool,
+        tool: call.display,
         text: "The call ended without a result before the turn finished.",
         isError: true,
       });
@@ -1230,11 +1268,13 @@ export class Sessions {
   private async permission(entry: Entry, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
     const live = entry.live;
     if (!live || live.closing.value || live.fenced.value) return { outcome: "cancelled" };
+    const offered = this.options.bridge ? await this.options.bridge.tools().catch(() => undefined) : undefined;
     const mapping = map({
       request,
       acpSessionId: entry.vibeSessionId ?? "",
       calls: live.calls,
       location: entry.cwd,
+      bridged: (tool) => bridgedCheck(offered, tool),
     });
     const id = request.toolCall?.toolCallId;
     const call = id === undefined ? undefined : live.calls.get(id);
@@ -1270,10 +1310,125 @@ export class Sessions {
       // A plain rejection ends the step, with no reason to surface.
       void this.fence(live, `rejected ${mapping.tool}`);
     }
+    // The MCP request that follows a granted ask runs without asking again.
+    if (outcome === "allowed" && call && bridgedCheck(offered, call.tool) !== undefined) call.approved = true;
     const key = typeof outcome === "object" ? "denied" : outcome;
     this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome: key });
     const answered = answer(request.options ?? [], outcome);
     return answered === "cancelled" ? { outcome: "cancelled" } : { outcome: "selected", optionId: answered.optionId };
+  }
+
+  // ------------------------------------------------------------------- bridge
+
+  /** The MCP servers a Vibe session is opened with: this session's bridge route. */
+  private async servers(entry: Entry): Promise<ReadonlyArray<McpServerSpec>> {
+    const bridge = this.options.bridge;
+    if (!bridge) return [];
+    entry.route ??= bridge.open(this.handler(entry)).catch((error: unknown) => {
+      // Without its route the session still runs, with Vibe's own tools only.
+      this.note("bridge.unavailable", { sessionID: entry.sessionID, reason: sanitize(error, 200) });
+      entry.route = undefined;
+      return undefined;
+    });
+    const route = await entry.route;
+    return route ? [route.spec] : [];
+  }
+
+  private async unroute(entry: Entry): Promise<void> {
+    const route = await entry.route?.catch(() => undefined);
+    entry.route = undefined;
+    if (route) this.options.bridge?.close(route.token);
+  }
+
+  /** What Vibe reaches through this session's route. */
+  private handler(entry: Entry): McpHandler {
+    return {
+      list: async () => {
+        const offered = await this.options.bridge?.tools();
+        return offered ? [...offered.values()].map((tool) => tool.listing) : [];
+      },
+      call: (name, args, signal) => this.bridged(entry, name, args, signal),
+    };
+  }
+
+  /**
+   * One MCP call from Vibe: matched to the call Vibe announced for it, asserted
+   * unless its ask was already granted, then run as one of the turn's fibers with
+   * Vibe's call id and the assistant message the host recorded that call under —
+   * which is how OpenChamber ties a page or a card to the part it shows.
+   */
+  private async bridged(
+    entry: Entry,
+    name: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<McpResult> {
+    const bridge = this.options.bridge;
+    const live = entry.live;
+    if (!bridge || !live || live.fenced.value || live.closing.value) {
+      return { text: "No OpenCode turn is running for this call.", isError: true };
+    }
+    const offered = (await bridge.tools()).get(name);
+    if (!offered) return { text: `OpenCode offers no tool named ${name}.`, isError: true };
+    const call = await claim(live, TOOL_PREFIX + name, args, signal);
+    if (!call) {
+      return { text: `The call to ${name} was not announced in this turn, so it was not run.`, isError: true };
+    }
+    const messageID = await bridge.messageOf(entry.sessionID, call.id, MESSAGE_WAIT_MS);
+    if (messageID === undefined) {
+      return { text: `OpenCode did not record the call to ${name}, so it was not run.`, isError: true };
+    }
+    if (live.fenced.value || signal.aborted) return { text: "The call was cancelled.", isError: true };
+    if (call.approved !== true) {
+      // No ask came (an approval mode that runs tools without asking): the host's
+      // permission is still checked, once, here.
+      const request: AssertRequest = {
+        sessionID: entry.sessionID,
+        agent: live.agent,
+        action: offered.action,
+        resources: [name],
+        metadata: { provider: "vibe", tool: name },
+      };
+      const outcome = await decide(this.options.assert, [request], live.fibers);
+      if (outcome !== "allowed") {
+        if (typeof outcome === "object") {
+          const reason = outcome.reason.trim().length > 0 ? outcome.reason : `the host's policy refused it for ${name}`;
+          live.emit({
+            type: "text",
+            text: `The user rejected Vibe's request to run "${name}": ${sanitize(reason, 300)}. This action is denied; the turn is ending.`,
+          });
+          void this.fence(live, `denied ${name}`);
+        } else if (outcome === "rejected") {
+          void this.fence(live, `rejected ${name}`);
+        }
+        this.note("bridge.refused", { sessionID: entry.sessionID, tool: name, outcome: typeof outcome === "object" ? "denied" : outcome });
+        return { text: `OpenCode did not allow ${name}.`, isError: true };
+      }
+    }
+    if (live.fenced.value || live.closing.value || signal.aborted) return { text: "The call was cancelled.", isError: true };
+    const fiber = Effect.runFork(
+      runTool(offered, args, {
+        sessionID: entry.sessionID,
+        agent: live.agent,
+        messageID,
+        id: call.id,
+        progress: () => Effect.void,
+      }),
+    );
+    const owned = fiber as unknown as Fiber.Fiber<void, unknown>;
+    live.fibers.add(owned);
+    const onAbort = () => {
+      void Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const exit = await Effect.runPromise(Fiber.await(fiber));
+      this.note("bridge.called", { sessionID: entry.sessionID, tool: name, ok: exit._tag === "Success" && !exit.value.isError });
+      return exit._tag === "Success" ? exit.value : { text: "The call was cancelled.", isError: true };
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      live.fibers.delete(owned);
+    }
   }
 
   // ------------------------------------------------------------------ fencing
@@ -1415,16 +1570,70 @@ function contentOf(update: Record<string, unknown>): string | undefined {
 }
 
 /** Vibe announces the tool name in `_meta.tool_name`. */
+/** How long a bridged call waits for the host to record Vibe's announcement. */
+const MESSAGE_WAIT_MS = 5_000;
+/** How long an MCP request waits for Vibe's own announcement of the call. */
+const CLAIM_WAIT_MS = 3_000;
+
+/** The check for a bridged tool's call, by Vibe's name for it. */
+function bridgedCheck(offered: ReadonlyMap<string, Offered> | undefined, tool: string): Check | undefined {
+  if (!offered || !tool.startsWith(TOOL_PREFIX)) return undefined;
+  const id = tool.slice(TOOL_PREFIX.length);
+  const found = offered.get(id);
+  return found ? { action: found.action, resources: [id] } : undefined;
+}
+
+/**
+ * The announced call an MCP request belongs to. Vibe announces a call (with its
+ * arguments) before it sends the request, but the MCP request carries no call id,
+ * so the call is the oldest unclaimed one of that tool with exactly these arguments.
+ */
+async function claim(
+  live: Live,
+  tool: string,
+  args: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<Call | undefined> {
+  const deadline = Date.now() + CLAIM_WAIT_MS;
+  for (;;) {
+    for (const call of live.calls.values()) {
+      if (call.tool !== tool || call.claimed === true || call.settled) continue;
+      if (!sameJson(call.rawInput, args)) continue;
+      call.claimed = true;
+      return call;
+    }
+    if (Date.now() >= deadline || signal.aborted || live.fenced.value) return undefined;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+/** Structural equality of two JSON values, key order ignored. */
+export function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left !== typeof right || left === null || right === null || typeof left !== "object") return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  if (Array.isArray(left)) {
+    const other = right as unknown[];
+    return left.length === other.length && left.every((value, index) => sameJson(value, other[index]));
+  }
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && sameJson(a[key], b[key]));
+}
+
 function toolName(update: Record<string, unknown>): string | undefined {
   const meta = update._meta as { tool_name?: unknown } | undefined;
   return typeof meta?.tool_name === "string" && meta.tool_name.length > 0 ? meta.tool_name : undefined;
 }
 
 /** The text a terminal update carries: its ACP content blocks, then `rawOutput`. */
-function resultText(update: Record<string, unknown>, failure: boolean): string {
+function resultText(update: Record<string, unknown>, failure: boolean, tool?: string): string {
   const parts = (Array.isArray(update.content) ? update.content : [])
     .map((block) => (block as { content?: { text?: unknown } }).content?.text)
-    .filter((text): text is string => typeof text === "string");
+    // Vibe appends an MCP tool's own name as a last content block; it is not output.
+    .filter((text): text is string => typeof text === "string" && (tool === undefined || text !== tool));
   if (typeof update.rawOutput === "string") parts.push(update.rawOutput);
   if (parts.length === 0) {
     const output = (update.rawOutput as { output?: unknown } | undefined)?.output;

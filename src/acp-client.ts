@@ -353,10 +353,11 @@ export class AcpClient {
   async newSession(
     cwd: string,
     options: { signal?: AbortSignal; timeoutMs?: number } = {},
+    mcpServers: ReadonlyArray<unknown> = [],
   ): Promise<AcpSessionNewResult> {
     return this.request<AcpSessionNewResult>(
       AGENT_METHODS.newSession,
-      { cwd, mcpServers: [] },
+      { cwd, mcpServers: [...mcpServers] },
       options,
     );
   }
@@ -401,10 +402,11 @@ export class AcpClient {
     sessionId: string,
     cwd: string,
     options: { signal?: AbortSignal; timeoutMs?: number } = {},
+    mcpServers: ReadonlyArray<unknown> = [],
   ): Promise<AcpSessionNewResult> {
     return this.request<AcpSessionNewResult>(
       AGENT_METHODS.loadSession,
-      { sessionId, cwd, mcpServers: [] },
+      { sessionId, cwd, mcpServers: [...mcpServers] },
       { ...options, timeoutMs: options.timeoutMs ?? 120_000 },
     );
   }
