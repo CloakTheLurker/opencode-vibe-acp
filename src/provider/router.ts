@@ -14,7 +14,17 @@
 
 import type { Sessions } from "./sessions.ts";
 
-const generations = new Map<string, Sessions>();
+/**
+ * On `globalThis`, not in this module: a reload can load a fresh copy of this
+ * module for the new generation while the cached model still holds the old copy.
+ * A table per copy would leave the old model looking in a table the new
+ * generation never registered in ("no live plugin generation backs this request").
+ */
+const TABLE = Symbol.for("opencode-vibe-acp.generations");
+const generations: Map<string, Sessions> = ((globalThis as Record<symbol, unknown>)[TABLE] ??= new Map()) as Map<
+  string,
+  Sessions
+>;
 
 /** Records the runtime of one activation. A re-registered id belongs to the newest. */
 export function register(id: string, sessions: Sessions): void {
