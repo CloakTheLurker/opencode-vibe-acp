@@ -19,7 +19,7 @@
 
 import { randomUUID } from "node:crypto";
 import { Model, Plugin, Provider } from "@opencode/plugin/effect";
-import { Effect, Stream } from "effect";
+import { Cause, Effect, Exit, Fiber, Option, Stream } from "effect";
 
 import {
   AGENT_HEADER,
@@ -469,18 +469,27 @@ interface ToolHost {
   readonly location: { readonly directory: string };
   readonly session: { readonly get: (input: { sessionID: string }) => Promise<unknown> };
   readonly permission: { readonly assert: (input: Record<string, unknown>) => Promise<void> };
+  /**
+   * The host's own assertion, still an Effect: the `vibe` tool runs it in a fiber
+   * of its own scope so a cancellation can interrupt and join it (the promise
+   * form above would be a fire-and-forget `runPromise` that outlives the call).
+   */
+  readonly permissionEffect: { readonly assert: (input: Record<string, unknown>) => Effect.Effect<void, unknown> };
 }
 
 /**
  * The two pre-existing tools are promise-based, but this Effect entry's
  * `ctx.session.get` and `ctx.permission.assert` return Effects. This adapter is
  * the one bridge between them; the helpers (and their tests) stay promise-shaped.
+ * The raw assertion is also exposed, because the tool must be able to interrupt
+ * it — a `runPromise` cannot be, so a cancelled call would leave it live.
  */
 function toolHost(ctx: Plugin.Context): ToolHost {
   return {
     location: { directory: ctx.location.directory },
     session: { get: (input) => Effect.runPromise(ctx.session.get(input as never)) },
     permission: { assert: (input) => Effect.runPromise(ctx.permission.assert(input as never)) },
+    permissionEffect: { assert: (input) => ctx.permission.assert(input as never) },
   };
 }
 
@@ -499,6 +508,19 @@ function vibeTool(ctx: Plugin.Context, pool: VibeAgentPool) {
         // user stop did before.
         const abort = new AbortController();
         yield* Effect.addFinalizer(() => Effect.sync(() => abort.abort()));
+        // Every host assertion the run forks, by fiber. A cancelled call must not
+        // leave a live assertion: the finalizer interrupts AND joins them, so a
+        // late "always" answer can no longer commit a saved allow-rule after the
+        // call is gone (the assertion input carries `save`, which is why this
+        // matters). This is the tool-path twin of the session's `live.fibers`.
+        const assertFibers = new Set<Fiber.Fiber<void, unknown>>();
+        yield* Effect.addFinalizer(() =>
+          Effect.gen(function* () {
+            if (assertFibers.size === 0) return;
+            yield* Fiber.interruptAll(assertFibers);
+            assertFibers.clear();
+          }),
+        );
         const input = rawInput as VibeToolInput;
         if (typeof input?.prompt !== "string" || !input.prompt.trim()) {
           throw new VibeAcpError("vibe: prompt is required and must be a non-empty string.");
@@ -529,7 +551,7 @@ function vibeTool(ctx: Plugin.Context, pool: VibeAgentPool) {
             ask:
               permission === "ask"
                 ? ({ title, resourceTitle, message }) =>
-                    askViaPermission(host, context, title, resourceTitle, message)
+                    askViaPermissionInterruptible(host, context, title, resourceTitle, message, assertFibers)
                 : undefined,
             onProgress: (progress) => {
               // Coalesced upstream: stage changes plus ~1/s. This callback runs in
@@ -655,6 +677,77 @@ export async function askViaPermission(
     // Plain rejection or an infrastructure failure: refuse this action.
     return false;
   }
+}
+
+/**
+ * The interruptible tool-path bridge. `askViaPermission` above runs
+ * `assert` as a fire-and-forget `Effect.runPromise`: once called, the assertion
+ * keeps running on its own and no one can interrupt it, so a *cancelled* tool
+ * call could still hold a host prompt open — and, because the assertion input
+ * carries `save`, a late "always" answer would commit a durable allow-rule for a
+ * call that is already gone.
+ *
+ * This runs the same assertion as a DETACHED fiber (it must not bind to the
+ * caller's scope, because `decidePermission`'s own interruptible wait is what
+ * keeps the run from being killed while the prompt is pending) and registers it
+ * in `fibers`. The tool's cancellation finalizer interrupts and joins the set,
+ * so a cancelled call never leaves a live assertion and never commits a saved
+ * grant afterward. The returned promise has the same contract as
+ * `askViaPermission`'s: it resolves `true` on approval, `false` on a plain
+ * rejection or a cancellation (the request is refused, Vibe takes a different
+ * approach), and rethrows a `Tool.Error` (a rejection with feedback) so the run
+ * ends and the model reads the reason.
+ */
+export function askViaPermissionInterruptible(
+  host: { permissionEffect: { assert: (input: Record<string, unknown>) => Effect.Effect<void, unknown> } },
+  context: { sessionID: string; agent: string; messageID: string; id: string },
+  title: string,
+  resourceTitle: string | undefined,
+  message: string,
+  fibers: Set<Fiber.Fiber<void, unknown>>,
+): Promise<boolean> {
+  const resource = vibeResource(resourceTitle ?? title);
+  const fiber = Effect.runFork<void, unknown>(
+    host.permissionEffect.assert({
+      sessionID: context.sessionID,
+      agent: context.agent,
+      source: { type: "tool", messageID: context.messageID, id: context.id },
+      action: "vibe",
+      resources: [resource],
+      save: [resource],
+      metadata: { vibe: { title, message } },
+    }),
+  );
+  fibers.add(fiber);
+  const settle = (): void => {
+    fibers.delete(fiber);
+  };
+  return new Promise<boolean>((resolve, reject) => {
+    const bridge = Fiber.await(fiber).pipe(
+      Effect.flatMap((exit) =>
+        Exit.isSuccess(exit)
+          ? Effect.sync(() => {
+              settle();
+              resolve(true);
+            })
+          : Effect.sync(() => {
+              settle();
+              const error = Option.getOrNull(Cause.findErrorOption(exit.cause));
+              if (error instanceof Error && error.name === "Tool.Error") {
+                // A deny rule or a rejection with feedback: the reason must reach
+                // the model, so it is rethrown. Match by class name, not
+                // instanceof, like the rest of the plugin.
+                reject(error);
+                return;
+              }
+              // A plain rejection, or the cancellation that interrupted the
+              // assertion: refuse this request and let Vibe take a different way.
+              resolve(false);
+            }),
+      ),
+    );
+    void Effect.runPromise(bridge);
+  });
 }
 
 // Exported for the test suite (the branch logic — Windows rejection, `@`
