@@ -32,7 +32,7 @@ import {
 import type { RunInput, Sessions } from "./sessions.ts";
 import { resolve } from "./router.ts";
 import { make as converter } from "./convert.ts";
-import { condenseHtmlError } from "./redact.ts";
+import { condenseUpstreamError } from "./redact.ts";
 
 /**
  * Why a request cannot run although its headers are complete: the plugin that
@@ -118,10 +118,10 @@ export class VibeLanguageModel implements LanguageModelV3 {
   }
 }
 
-/** An error whose message carries an HTML page, shortened to one line; any other unchanged. */
+/** An unreadable error from Mistral's API, shortened to one line (`condenseUpstreamError`); any other unchanged. */
 export function readable(error: unknown): unknown {
   if (!(error instanceof Error)) return error;
-  const message = condenseHtmlError(error.message);
+  const message = condenseUpstreamError(error.message);
   if (message === error.message) return error;
   const short = new Error(message, { cause: error });
   short.name = error.name;
