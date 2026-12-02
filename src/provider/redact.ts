@@ -33,6 +33,50 @@ export function sanitize(value: unknown, limit = DEFAULT_LIMIT): string {
   return text.length > size ? `${text.slice(0, size)}…` : text;
 }
 
+const HTML_START = /<!DOCTYPE html|<html[\s>]/i;
+
+/**
+ * An error whose text carries a whole HTML page (Mistral's API sits behind
+ * Cloudflare, and an outage there answers with an error page that Vibe passes on
+ * verbatim) is shortened to one line: what came before the page, the page's
+ * title and its timestamp, and what to do. Anything else is returned unchanged.
+ */
+export function condenseHtmlError(message: string): string {
+  const start = message.search(HTML_START);
+  if (start < 0) return message;
+  const before = message
+    .slice(0, start)
+    .replace(/\s*Body:\s*$/i, "")
+    .replace(/\s*Content-Type\s+"[^"]*"\.?\s*$/i, "")
+    .trim()
+    .replace(/[.:]$/, "");
+  const html = message.slice(start);
+  const title = plain(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? "");
+  const time = /\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC\b/.exec(html)?.[0];
+  const code = Number(/\bStatus (\d{3})\b/i.exec(before)?.[1] ?? /\bError code (\d{3})\b/i.exec(html)?.[1] ?? NaN);
+  const what = `${before || "The server answered"} with an HTML error page instead of an answer`;
+  const detail = [title ? `"${title}"` : "", time ? `at ${time}` : ""].filter(Boolean).join(" ");
+  const advice =
+    code >= 500 && code <= 599
+      ? " This is a problem on Mistral's side and is usually brief: send the message again to continue."
+      : "";
+  return `${what}${detail ? ` (${detail})` : ""}.${advice}`;
+}
+
+/** Text of an HTML fragment: tags dropped, the common entities decoded, spaces collapsed. */
+function plain(fragment: string): string {
+  return fragment
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
 /** Keeps the tail of a stream so a long-running child cannot grow it. */
 export class Tail {
   private text = "";

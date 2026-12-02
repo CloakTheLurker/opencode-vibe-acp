@@ -741,3 +741,10 @@ test("a second permission ask after a feedback rejection is cancelled without a 
   assert.match(result.text, /test database/, "the feedback reached the model-facing text");
   await pool.disposeAll();
 });
+
+test("an HTML error page is shortened before any hint is chosen, so a 404 page is not read as a missing binary", () => {
+  const page = 'API error occurred: Status 404 Content-Type "text/html". Body: <!DOCTYPE html><html><head><title>404 Not Found</title></head><body>not found</body></html>';
+  const explained = explainTurnError(new AcpError(page), 0);
+  assert.equal(explained.message, 'API error occurred: Status 404 with an HTML error page instead of an answer ("404 Not Found").');
+  assert.ok(!/not installed/.test(explained.message));
+});
