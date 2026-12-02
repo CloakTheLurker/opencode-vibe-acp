@@ -15,7 +15,7 @@ import { join } from "node:path";
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { Effect } from "effect";
 
-import { Sessions, type Bridge, type DirectorySource, type RunInput, type SessionStore } from "../../src/provider/sessions.ts";
+import { Sessions, type Bridge, type Children, type DirectorySource, type RunInput, type SessionStore } from "../../src/provider/sessions.ts";
 import type { Assert, AssertRequest } from "../../src/provider/permission.ts";
 import { make as converter, type TurnEvent } from "../../src/provider/convert.ts";
 import type { SessionKind } from "../../src/provider/config.ts";
@@ -111,6 +111,10 @@ export interface HarnessOptions {
   readonly requestTimeoutMs?: number;
   /** OpenCode's own tools for Vibe. */
   readonly bridge?: Bridge;
+  /** Mirrors Vibe's subagents as child sessions. */
+  readonly children?: Children;
+  readonly mirrorPollMs?: number;
+  readonly mirrorIdleMs?: number;
 }
 
 export interface Harness {
@@ -173,6 +177,9 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     },
     store: storage,
     ...(options.bridge === undefined ? {} : { bridge: options.bridge }),
+    ...(options.children === undefined ? {} : { children: options.children }),
+    ...(options.mirrorPollMs === undefined ? {} : { mirrorPollMs: options.mirrorPollMs }),
+    ...(options.mirrorIdleMs === undefined ? {} : { mirrorIdleMs: options.mirrorIdleMs }),
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
     limits,

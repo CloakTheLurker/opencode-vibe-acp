@@ -84,6 +84,8 @@ export function parseMode(value: unknown): ApprovalMode {
 export const STORAGE_CATALOG = "models";
 /** `opencodeSessionId → { vibeSessionId, seen, messages, inflight }`. */
 export const STORAGE_SESSION = "session/";
+/** One OpenCode child session that mirrors a Vibe subagent, by that session's id. */
+export const STORAGE_MIRROR = "mirror/";
 /** Set once the plugin connected the Vibe login itself, so a removed connection stays removed. */
 export const STORAGE_CONNECTED = "integration/connected";
 

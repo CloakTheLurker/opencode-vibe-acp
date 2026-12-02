@@ -18,7 +18,8 @@
 
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider";
 import { Effect, Fiber } from "effect";
 
@@ -34,6 +35,7 @@ import {
 } from "../protocol.ts";
 import {
   CLIENT_INFO,
+  STORAGE_MIRROR,
   STORAGE_SESSION,
   UTILITY_SETTING,
   parseMode,
@@ -65,6 +67,7 @@ import {
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest, type Check } from "./permission.ts";
 import { TOOL_PREFIX, type McpHandler, type McpResult, type McpServerSpec } from "./mcp-server.ts";
 import { run as runTool, type Offered } from "./tool-bridge.ts";
+import { events as childEvents, isChildId, progress as childProgress, readChild } from "./subagents.ts";
 import { AllowanceRefused, decideAllowance, requireIdentity, type AccountAnswer, type IdentityAnswer } from "./gate.ts";
 import { readLimits, type Limits } from "./limits.ts";
 
@@ -120,8 +123,28 @@ export interface Bridge {
   messageOf(sessionID: string, callID: string, timeoutMs: number): Promise<string | undefined>;
 }
 
+/** Creates the OpenCode child sessions that mirror Vibe's subagents (`subagents.ts`). */
+export interface Children {
+  /** Creates the child session and returns its id. */
+  create(input: {
+    readonly parentSessionID: string;
+    readonly directory: string;
+    readonly title: string;
+    readonly model: string;
+    readonly agent: string;
+  }): Promise<string>;
+  /** Sends the child its task, which starts its (mirrored) turn. */
+  prompt(sessionID: string, text: string): Promise<void>;
+}
+
 export interface SessionOptions {
   readonly launcher: Launcher;
+  /** Mirrors Vibe's subagents as child sessions; absent, they stay a tool call. */
+  readonly children?: Children;
+  /** How often a mirror reads its subagent's session store (tests lower it). */
+  readonly mirrorPollMs?: number;
+  /** How long a mirror waits on a subagent whose store does not move (tests lower it). */
+  readonly mirrorIdleMs?: number;
   /** Hands OpenCode's own tools to Vibe; absent, Vibe has only its own. */
   readonly bridge?: Bridge;
   readonly store: SessionStore;
@@ -183,6 +206,8 @@ interface Call extends AnnouncedCall {
 interface Live {
   readonly sessionID: string;
   readonly agent: string;
+  /** The Vibe model this turn runs, which a mirrored subagent session is shown on. */
+  readonly model: string;
   readonly emit: (event: TurnEvent) => void;
   readonly fenced: { value: boolean };
   readonly finished: { value: boolean };
@@ -350,6 +375,8 @@ function cancelled(): Refused {
 
 export class Sessions {
   private readonly entries = new Map<string, Entry>();
+  /** The Vibe subagents a child session was already started for, by child id. */
+  private readonly mirrored = new Set<string>();
   private readonly queues = new Map<string, Promise<void>>();
   private readonly pending = new Set<Promise<void>>();
   /** Sessions that were deleted: nothing may spawn for them again. */
@@ -440,6 +467,10 @@ export class Sessions {
   private async turn(input: RunInput): Promise<void> {
     const sessionID = input.sessionID;
     this.launchable(sessionID);
+    // A session that mirrors a Vibe subagent never reaches Vibe: its turn is the
+    // subagent's transcript, read from Vibe's store.
+    const mirror = await this.mirrorRow(sessionID);
+    if (mirror !== undefined) return this.mirrorTurn(input, mirror);
     const cwd = await this.options.directory(sessionID);
     if (!isAbsolute(cwd) || !isDirectory(cwd)) {
       throw new Refused(`vibe: the session directory ${cwd} is not an existing local directory, so the request is refused`);
@@ -462,6 +493,17 @@ export class Sessions {
     const unverified = entry.unverified !== undefined;
     const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, rendered.keys);
     const seedSession = !unverified && (entry.vibeSessionId === undefined || restart);
+    if (!unverified && !seedSession && (await this.onlyMirrorResults(sessionID, rendered.plain.slice(entry.seen?.count ?? 0)))) {
+      // OpenCode hands a finished child's answer back to its parent as a new message.
+      // For a mirror, that answer is the subagent's report, which Vibe already
+      // received itself: it is recorded as delivered and nothing is sent.
+      const stored = await this.persist(entry, seenOf(rendered.keys), entry.messages);
+      this.note("subagent.absorbed", { sessionID });
+      input.emit({ type: "usage", usage: EMPTY_USAGE });
+      input.emit({ type: "finish", reason: "stop", raw: "subagent result" });
+      if (stored !== undefined) throw stored;
+      return;
+    }
     const plan: Plan = {
       seedSession,
       restart,
@@ -478,6 +520,7 @@ export class Sessions {
     const live: Live = {
       sessionID,
       agent: input.agent,
+      model: input.model,
       abandoned,
       abandon,
       emit: input.emit,
@@ -1203,6 +1246,7 @@ export class Sessions {
   private track(live: Live, update: Record<string, unknown>): void {
     const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
     if (id === undefined) return;
+    this.spawned(live, update);
     const tool = toolName(update);
     const rawInput = update.rawInput;
     let call = live.calls.get(id);
@@ -1316,6 +1360,118 @@ export class Sessions {
     this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome: key });
     const answered = answer(request.options ?? [], outcome);
     return answered === "cancelled" ? { outcome: "cancelled" } : { outcome: "selected", optionId: answered.optionId };
+  }
+
+  // ---------------------------------------------------------------- subagents
+
+  /**
+   * A Vibe subagent that just started, seen in its `agents.spawn` call: its child
+   * session is created once, recorded, and given its task — in that order, because
+   * the task starts the child's turn, and that turn must find the record.
+   */
+  private spawned(live: Live, update: Record<string, unknown>): void {
+    const children = this.options.children;
+    if (!children) return;
+    const meta = update._meta as { effect_kind?: unknown; child_session_id?: unknown; agent?: unknown; task?: unknown } | undefined;
+    if (meta?.effect_kind !== "subagent" || !isChildId(meta.child_session_id)) return;
+    const child = meta.child_session_id;
+    if (this.mirrored.has(child)) return;
+    this.mirrored.add(child);
+    const entry = this.entries.get(live.sessionID);
+    if (!entry) return;
+    const input = (update.rawInput ?? {}) as { task?: unknown; agent?: unknown };
+    const task = typeof meta.task === "string" ? meta.task : typeof input.task === "string" ? input.task : "";
+    const agent = typeof meta.agent === "string" ? meta.agent : typeof input.agent === "string" ? input.agent : "subagent";
+    const title = `${agent}: ${task.replace(/\s+/g, " ").trim()}`.slice(0, 100);
+    void (async () => {
+      const sessionID = await children.create({
+        parentSessionID: live.sessionID,
+        directory: entry.cwd,
+        title,
+        model: live.model,
+        agent: live.agent,
+      });
+      await this.options.store.set(STORAGE_MIRROR + sessionID, { child, parent: live.sessionID });
+      await children.prompt(sessionID, task || title);
+      this.note("subagent.mirrored", { sessionID: live.sessionID, child: sessionID });
+    })().catch((error: unknown) => {
+      this.note("subagent.unmirrored", { sessionID: live.sessionID, reason: sanitize(error, 200) });
+    });
+  }
+
+  /**
+   * Whether every new user message is OpenCode's hand-back of a mirror child's
+   * answer (`<background-result kind="subagent" sessionID="…">`) for a child this
+   * session spawned. Anything else — a word from the user beside it — is sent.
+   */
+  private async onlyMirrorResults(sessionID: string, fresh: ReadonlyArray<string>): Promise<boolean> {
+    if (!this.options.children || fresh.length === 0) return false;
+    for (const text of fresh) {
+      const match = /^<background-result kind="subagent" sessionID="(ses_[A-Za-z0-9_-]+)"[^>]*>[\s\S]*<\/background-result>$/.exec(text.trim());
+      if (!match) return false;
+      const row = (await this.options.store.get(STORAGE_MIRROR + match[1]).catch(() => undefined)) as
+        | { parent?: unknown; child?: unknown }
+        | undefined;
+      if (!row || !isChildId(row.child) || row.parent !== sessionID) return false;
+    }
+    return true;
+  }
+
+  private async mirrorRow(sessionID: string): Promise<MirrorRow | undefined> {
+    if (!this.options.children) return undefined;
+    const row = (await this.options.store.get(STORAGE_MIRROR + sessionID).catch(() => undefined)) as
+      | { child?: unknown; parent?: unknown; done?: unknown }
+      | undefined;
+    if (!row || !isChildId(row.child)) return undefined;
+    return { child: row.child, parent: typeof row.parent === "string" ? row.parent : "", done: row.done === true };
+  }
+
+  /**
+   * The turn of a mirror session: the subagent's store is read until it is done (or
+   * stops moving, or the user stops the turn), and each new step is streamed as it
+   * lands. No prompt is sent and no token is spent: the work is the subagent's.
+   */
+  private async mirrorTurn(input: RunInput, row: MirrorRow): Promise<void> {
+    if (row.done) {
+      throw new Refused(
+        "vibe: this session shows the work of one of Vibe's subagents, which has finished. It cannot be continued; " +
+          "continue in the session that started it.",
+      );
+    }
+    const home = this.options.launcher.env.VIBE_HOME || join(homedir(), ".vibe");
+    const poll = this.options.mirrorPollMs ?? MIRROR_POLL_MS;
+    const idle = this.options.mirrorIdleMs ?? MIRROR_IDLE_MS;
+    const sent = childProgress();
+    let generation: string | undefined;
+    let moved = Date.now();
+    let ending: string | undefined;
+    for (;;) {
+      if (input.signal.aborted) break;
+      const read = readChild(home, row.child);
+      if (read.kind === "unreadable") {
+        ending = `Vibe's record of this subagent could not be read (${read.reason}), so its steps are not shown here.`;
+        break;
+      }
+      if (read.kind === "snapshot") {
+        if (read.snapshot.generation !== generation) {
+          generation = read.snapshot.generation;
+          moved = Date.now();
+        }
+        for (const event of childEvents(read.snapshot, sent)) input.emit(event);
+        if (read.snapshot.finished) break;
+      }
+      if (Date.now() - moved > idle) {
+        ending = "Vibe's record of this subagent stopped changing before it finished; what it holds so far is shown.";
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, poll));
+    }
+    if (ending !== undefined) input.emit({ type: "text", text: `\n\n${ending}` });
+    await this.options.store
+      .set(STORAGE_MIRROR + input.sessionID, { child: row.child, parent: row.parent, done: !input.signal.aborted })
+      .catch(() => {});
+    input.emit({ type: "usage", usage: EMPTY_USAGE });
+    input.emit({ type: "finish", reason: "stop", raw: input.signal.aborted ? "aborted" : "mirrored" });
   }
 
   // ------------------------------------------------------------------- bridge
@@ -1570,6 +1726,18 @@ function contentOf(update: Record<string, unknown>): string | undefined {
 }
 
 /** Vibe announces the tool name in `_meta.tool_name`. */
+/** One mirror session's record: the subagent it shows, the session that spawned it. */
+interface MirrorRow {
+  readonly child: string;
+  readonly parent: string;
+  readonly done: boolean;
+}
+
+/** How often a mirror reads its subagent's store. */
+const MIRROR_POLL_MS = 1_000;
+/** How long a mirror waits on a store that does not move before it shows what it has. */
+const MIRROR_IDLE_MS = 30 * 60 * 1000;
+
 /** How long a bridged call waits for the host to record Vibe's announcement. */
 const MESSAGE_WAIT_MS = 5_000;
 /** How long an MCP request waits for Vibe's own announcement of the call. */

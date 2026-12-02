@@ -36,6 +36,8 @@ interface Rendered {
    * the key even though the text is byte-identical (ARCHITECTURE §3.4).
    */
   readonly keys: ReadonlyArray<string>;
+  /** Each user message's own text, unrendered, parallel to `users`. */
+  readonly plain: ReadonlyArray<string>;
 }
 
 /**
@@ -182,6 +184,7 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
   const users: string[] = [];
   const userImages: Array<ReadonlyArray<ImageBlock>> = [];
   const keys: string[] = [];
+  const plain: string[] = [];
   for (const message of prompt) {
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n");
@@ -197,9 +200,10 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
       users.push(text);
       userImages.push(images);
       keys.push(keyOf(text, images));
+      plain.push(lines.join("\n"));
     }
   }
-  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages, keys };
+  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages, keys, plain };
 }
 
 /** A later turn: every newly admitted user input, in order, as one text block. */
