@@ -12,9 +12,9 @@ opencode ─┬─ provider (primary turns) ──▶ one vibe-acp per session �
 
 ## Why
 
-From 1 December 2026 Mistral counts usage made through "third-party coding tools or harnesses" against the small monthly **API** allowance instead of the **Vibe** allowance. Sessions served by Mistral's own agent — `vibe-acp` (ACP) and headless `vibe -p` — keep drawing from the Vibe allowance whichever client launches them (confirmed in writing by Mistral support, 2026-11-25).
+From 1 December 2026 Mistral counts usage made through "third-party coding tools or harnesses" against the small monthly **API** allowance instead of the **Vibe** allowance. Sessions served by Mistral's own agent — `vibe-acp` (ACP) and headless `vibe -p` — keep drawing from the Vibe allowance whichever client launches them, according to Mistral support.
 
-Client identity is irrelevant to billing per Mistral's confirmation; what counts is that Vibe is the agent. The provider surface exists so OpenCode can use that agent as a normal model backend; the `vibe` tool is the one-shot form for a self-contained task. Both keep the model calls in Vibe, so they bill to the Vibe allowance.
+According to Mistral support, client identity does not decide billing; what counts is that Vibe is the agent. The provider surface exists so OpenCode can use that agent as a normal model backend; the `vibe` tool is the one-shot form for a self-contained task. Both keep the model calls in Vibe, so they bill to the Vibe allowance.
 
 Keep a monthly balance cross-check anyway: run one sized turn after the metering reset and compare both balances. The provider's stream reports per-turn usage as OpenCode's own (that is the point of a provider); the `vibe` tool reports its tokens in `metadata.usage`, deliberately not as the session's own usage, so a tool call never inflates OpenCode's claimed spend.
 
@@ -165,6 +165,10 @@ Tip: point `[utility_models] smart_approve` at a small fast model — each class
 - A startup sweep reaps `vibe-acp` children left by a crashed OpenCode server, using an on-disk pid registry (`~/.local/share/opencode-vibe-acp/pids.<server-pid>-<run-id>.json`, one file per server instance, so two servers can never clobber each other's rows and a recycled pid cannot adopt a dead server's file). It verifies each recorded pid still looks like a `vibe-acp` before killing, so a recycled pid now owned by an unrelated process is dropped from the registry but spared. A `vibe-acp` you started by hand never appears in that registry and is never touched.
 - Cancelling during the ~6.5s cold start, or late in a quiet stretch, reports **cancelled**, not timed out.
 
+## License
+
+MIT, see [LICENSE](LICENSE). Parts are ported from [opencode-vibe-agent](https://github.com/PVLPM/opencode-vibe-agent) (MIT); its notice is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Development
 
 ```bash
@@ -203,6 +207,6 @@ test/live-smoke.ts   Live checks against real vibe-acp
 
 ## Metering
 
-Mistral support confirmed in writing (25 November 2026) that a session served by `vibe-acp` keeps drawing from the Vibe allowance after 1 December 2026, no matter which editor launched it: what counts is that Vibe is the agent, not the ACP client name the editor declares. Headless `vibe -p` counts the same way. Only a tool that calls the models with your Vibe key directly moves to the API allowance.
+According to Mistral support, a session served by `vibe-acp` keeps drawing from the Vibe allowance after 1 December 2026, no matter which editor launched it: what counts is that Vibe is the agent, not the ACP client name the editor declares. Headless `vibe -p` counts the same way. Only a tool that calls the models with your Vibe key directly moves to the API allowance.
 
 The classification happens server-side, so keep a cheap monthly cross-check: one sized turn after the reset, compared against both balances. This plugin's `metadata.usage` supplies the token counts that check needs.
