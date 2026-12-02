@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import { catalogUpdate } from "../../index.ts";
 import { CATALOG_VERSION } from "../../src/provider/config.ts";
 
 const here = new URL(".", import.meta.url);
-const FAKE_AGENT = new URL("../fake/provider-agent.mjs", here).pathname;
+const FAKE_AGENT = fileURLToPath(new URL("../fake/provider-agent.mjs", here));
 const scratch = mkdtempSync(join(tmpdir(), "vibe-catalog-"));
 
 const MODELS = [

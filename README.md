@@ -21,7 +21,7 @@ Mistral classifies usage on its servers, so check your balances once a month any
 ## Requirements
 
 - OpenCode v2 with the shared plugin server. The plugin source is TypeScript, and OpenCode loads it with its own runtime. The plugin never starts `node` itself. Its child process is `vibe-acp`, a Python script.
-- POSIX (macOS or Linux). The process-group kill, the orphan sweep through the pid registry (`ps`) and the `PATH` lookup work on POSIX only. On Windows the plugin still starts `vibe-acp` and talks to it. But it never reaps orphans, and a kill reaches only the direct process.
+- macOS, Linux or Windows. CI runs the test suite on all three. On Windows, OpenCode's runtime (Bun) provides the Job Object containment described under "Limits to know". Without it, a stop falls back to `taskkill /T`.
 - Node ≥ 22.18 for `npm test` and for type stripping of the `.ts` sources. Older 22.x versions need `--experimental-strip-types`.
 - Mistral Vibe, installed so that `vibe-acp` is on `PATH`:
 
@@ -149,9 +149,12 @@ The provider writes the value that the turn needs, and it cannot avoid touching 
 
 Model discovery switches through every model the same way to read its thinking levels. When it is done, it restores the model and level it found. Discovery alone leaves your Vibe default as it was.
 
-**Containment is a process-group kill, not a Job Object.** The reference design puts each child in a Windows Job Object. This plugin runs on POSIX, where each child runs in its own process group. A kill reaches the whole process tree, not only the `vibe-acp` root. At startup, the tool's on-disk pid registry also reaps children that a crashed server left behind. Provider children are not in that registry.
+**How the plugin ends a child's process tree depends on the system.**
 
-A process group gives no guarantee about the tree, as a Job Object does on Windows. The plugin cannot prove that a finished turn left nothing running next to `vibe-acp`. So a stopped turn always ends the whole tree instead of keeping the child. For hard boundaries, use isolation at the OS level, such as a container or a throwaway checkout.
+- **macOS and Linux:** each child runs in its own process group. A kill reaches the whole tree, not only the `vibe-acp` root. At startup, the tool's on-disk pid registry also reaps children that a crashed server left behind. Provider children are not in that registry.
+- **Windows:** right after the start, the plugin puts each child in its own Job Object with kill-on-close. Every process the child starts joins the job. A stop ends the whole job and waits until the job is empty. If the OpenCode server dies, Windows ends the tree too, so the orphan sweep does not run on Windows. The Job Object needs Bun's FFI, which OpenCode's runtime has. Without it, a stop uses `taskkill /T /F`, which misses a process whose parent already exited.
+
+A process group gives no guarantee about the tree, as a Job Object does. The plugin cannot prove that a finished turn left nothing running next to `vibe-acp`. So a stopped turn always ends the whole tree instead of keeping the child. For hard boundaries, use isolation at the OS level, such as a container or a throwaway checkout.
 
 ## The `vibe` tool
 
@@ -265,6 +268,7 @@ It checks the three facts that the design depends on: the version handshake, a s
 index.ts                     Plugin entry: provider, integration, vibe + vibe_budget tools, cleanup
 src/protocol.ts              ACP surface: methods, payload types, version gate, rejection type
 src/acp-client.ts            JSON-RPC client over stdio: spawn, handshake, sessions, cancel, silence, frame cap
+src/containment.ts           Windows: Job Object per child, taskkill /T fallback
 src/pool.ts                  Warm process pool for the tool: LRU, refcount, idle teardown, pid registry, orphan sweep
 src/vibe.ts                  Tool turns: streaming, progress, permission policy, result
 src/budget.ts                Read the monthly Vibe allowance through Vibe's own billing stack
@@ -281,5 +285,6 @@ test/fake-agent.mjs          Scripted ACP agent for the tool tests (incl. the no
 test/fake/provider-agent.mjs Scripted ACP agent for the provider tests
 test/*.test.ts               Tool, client, budget, gate and orphan-sweep tests
 test/provider/*.test.ts      Provider tests
+test/windows-job.bun.ts      Job Object checks on Windows (run with Bun; CI does)
 test/live-smoke.ts           Live checks against real vibe-acp
 ```

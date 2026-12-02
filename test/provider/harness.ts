@@ -11,6 +11,8 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { after } from "node:test";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { Effect } from "effect";
@@ -20,7 +22,15 @@ import type { Assert, AssertRequest } from "../../src/provider/permission.ts";
 import { make as converter, type TurnEvent } from "../../src/provider/convert.ts";
 import type { SessionKind } from "../../src/provider/config.ts";
 
-export const AGENT = new URL("../fake/provider-agent.mjs", import.meta.url).pathname;
+// A host that stays alive while a test file runs. The plugin waits on its children
+// with unref'd timers, so a process exit is never delayed by it; a test that waits
+// on a child whose exit is withheld would otherwise leave nothing that keeps the
+// event loop running, and Node 22 cancels the test ("Promise resolution is still
+// pending but the event loop has already resolved"). Cleared after the file's last test.
+const keepAlive = setInterval(() => {}, 1_000);
+after(() => clearInterval(keepAlive));
+
+export const AGENT = fileURLToPath(new URL("../fake/provider-agent.mjs", import.meta.url));
 
 export interface LogEntry {
   readonly t: number;
@@ -193,12 +203,6 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       .filter((line) => line.trim().length > 0)
       .map((line) => JSON.parse(line) as LogEntry);
 
-  // A host that is alive for the whole turn. The plugin's shutdown paths poll with
-  // unref'd timers so a process exit is never delayed, and a test that outlives
-  // every other handle would never see those polls advance: this is the handle.
-  const host = setInterval(() => {}, 1_000);
-  host.unref();
-
   return {
     dir,
     cwd,
@@ -216,7 +220,6 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     settle: (drive) => settleTurn(sessions, drive),
     dispose: async () => {
       await sessions.dispose();
-      clearInterval(host);
     },
   };
 }

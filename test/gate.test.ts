@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +16,7 @@ import {
 } from "../src/provider/gate.ts";
 
 const here = new URL(".", import.meta.url);
-const FAKE_AGENT = new URL("fake-agent.mjs", here).pathname;
+const FAKE_AGENT = fileURLToPath(new URL("fake-agent.mjs", here));
 const scratch = mkdtempSync(join(tmpdir(), "vibe-gate-"));
 
 // The reference answer: a Vibe subscription sign-in, pay-as-you-go off.

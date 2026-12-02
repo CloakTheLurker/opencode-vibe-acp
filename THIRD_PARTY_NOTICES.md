@@ -2,7 +2,7 @@
 
 ## opencode-vibe-agent
 
-Parts of the provider (`src/provider/sessions.ts`, `permission.ts`, `convert.ts`, `prompt.ts`, `router.ts`, `catalog.ts`, `limits.ts`, `locate.ts`, `language-model.ts`, `redact.ts`) and of its test suite (`test/fake/provider-agent.mjs`, `test/provider/harness.ts`, `sessions.test.ts`, `permission.test.ts`, `router.test.ts`) are ported from [opencode-vibe-agent](https://github.com/PVLPM/opencode-vibe-agent), used under the MIT License:
+The Windows Job Object code (`src/containment.ts`) and parts of the provider (`src/provider/sessions.ts`, `permission.ts`, `convert.ts`, `prompt.ts`, `router.ts`, `catalog.ts`, `limits.ts`, `locate.ts`, `language-model.ts`, `redact.ts`) and of its test suite (`test/fake/provider-agent.mjs`, `test/provider/harness.ts`, `sessions.test.ts`, `permission.test.ts`, `router.test.ts`) are ported from [opencode-vibe-agent](https://github.com/PVLPM/opencode-vibe-agent), used under the MIT License:
 
 ```text
 MIT License

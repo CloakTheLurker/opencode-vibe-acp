@@ -52,7 +52,11 @@ function waitExit(child: ChildProcess, ms: number): Promise<boolean> {
  * non-vibe process whose server is dead. The sweep must kill (a) and spare (b)
  * — that is the recycled-pid guard.
  */
-test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", async (t) => {
+
+// The sweep needs `ps`; on Windows it does not run (a Job Object ends with the server).
+const NOT_ON_WINDOWS = { skip: process.platform === "win32" ? "the orphan sweep is POSIX-only" : false };
+
+test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", NOT_ON_WINDOWS, async (t) => {
   const regDir = mkdtempSync(join(scratch, "reg-"));
   const savedRegDir = process.env.VIBE_ACP_REGISTRY_DIR;
   process.env.VIBE_ACP_REGISTRY_DIR = regDir;
@@ -126,7 +130,7 @@ test("orphan sweep: reaps a dead server's vibe-acp, spares a recycled pid", asyn
   other.kill("SIGKILL");
 });
 
-test("orphan sweep: a row registered during the sweep survives it", async (t) => {
+test("orphan sweep: a row registered during the sweep survives it", NOT_ON_WINDOWS, async (t) => {
   // The round-2 registry race, regression-tested: the startup sweep reads the
   // dead server's file, then this server registers its own process while the
   // sweep is still in its `ps` calls. The sweep must delete only the dead
@@ -207,7 +211,7 @@ test("orphan sweep: a row registered during the sweep survives it", async (t) =>
   acquired.release();
 });
 
-test("the startup sweep does not run after the pool is closed", async (t) => {
+test("the startup sweep does not run after the pool is closed", NOT_ON_WINDOWS, async (t) => {
   // A pool that is unloaded before its first event-loop tick must not still
   // act on the shared registry files: pre-fix, the constructor's setTimeout(0)
   // sweep ran anyway — rewriting other servers' files (and, for live dead-row

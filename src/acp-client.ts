@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { contain as containInJob, taskkillTree, type Contain, type Job } from "./containment.ts";
 
 import {
   AGENT_METHODS,
@@ -107,6 +108,11 @@ export interface AcpClientOptions {
    * unreachable. Production never sets it.
    */
   holdChildExit?: (release: () => void) => void;
+  /**
+   * Windows only: how the child's tree is contained. Absent uses a Job Object
+   * (`containment.ts`); `null` forces the `taskkill /T` fallback. Tests set it.
+   */
+  contain?: Contain | null;
   onSessionUpdate?: (sessionId: string, update: AcpSessionUpdate) => void;
   onPermissionRequest?: PermissionHandler;
   onStderr?: (chunk: string) => void;
@@ -215,6 +221,8 @@ export class AcpClient {
   private nextId = 1;
   private settled = false;
   private disposed = false;
+  /** Windows: the Job Object that holds this child's whole tree, when one could be made. */
+  private job?: Job;
   private exited = false;
   /** The one teardown of this child; a re-entrant dispose or close joins it. */
   private teardown?: Promise<void>;
@@ -254,6 +262,15 @@ export class AcpClient {
       detached: this.options.detached && process.platform !== "win32",
       windowsHide: true,
     });
+    // Windows has no process groups: the tree goes into a Job Object right after
+    // the spawn, before the first stdin byte, so everything the child starts is in it.
+    if (process.platform === "win32" && this.options.contain !== null) {
+      try {
+        this.job = (this.options.contain ?? containInJob)(this.child.pid);
+      } catch {
+        this.job = undefined;
+      }
+    }
 
     // Keep the agent process ref'd: dispose() must be able to wait for the
     // exit to complete teardown deterministically. The OpenCode server is the
@@ -559,7 +576,24 @@ export class AcpClient {
    * cancel leaves the child unsettled, or a foreign member in its group.
    */
   terminate(): void {
-    killGroup(this.child.pid, "SIGKILL");
+    this.killTree("SIGKILL");
+  }
+
+  /** Whether this child's tree is held in a Windows Job Object. */
+  get contained(): boolean {
+    return this.job !== undefined;
+  }
+
+  /**
+   * Ends the child's tree: the process group on POSIX; on Windows the Job Object,
+   * or `taskkill /T` when there is none. The root is signalled in every case.
+   */
+  private killTree(signal: NodeJS.Signals): void {
+    if (process.platform === "win32") {
+      if (this.job) this.job.terminate();
+      else if (signal === "SIGKILL") taskkillTree(this.child.pid);
+    }
+    killGroup(this.child.pid, signal);
   }
 
   /**
@@ -575,11 +609,29 @@ export class AcpClient {
    */
   async close(): Promise<{ confirmed: boolean; note?: string }> {
     await this.dispose();
-    if (this.isExited) return { confirmed: true };
-    return {
-      confirmed: false,
-      note: "the process did not report its exit within the teardown budget",
-    };
+    if (!this.isExited) {
+      return {
+        confirmed: false,
+        note: "the process did not report its exit within the teardown budget",
+      };
+    }
+    const job = this.job;
+    if (!job) return { confirmed: true };
+    // Windows: the root's exit is not the tree. The job must be empty; until it
+    // is, the handle stays open, so kill-on-close still covers what is left.
+    const until = Date.now() + this.options.teardownMs;
+    for (;;) {
+      const active = job.active();
+      if (active === 0) {
+        job.close();
+        this.job = undefined;
+        return { confirmed: true };
+      }
+      if (active === undefined) return { confirmed: false, note: "the job object query failed" };
+      if (Date.now() >= until) return { confirmed: false, note: `${active} process(es) still in the job object` };
+      job.terminate();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
   }
 
   /**
@@ -625,12 +677,12 @@ export class AcpClient {
     await this.waitForExit(Math.min(TERMINATE_GRACE_MS, this.budgetLeft(startedAt)));
 
     if (!this.isExited) {
-      killGroup(this.child.pid, "SIGTERM");
+      this.killTree("SIGTERM");
       await this.waitForExit(this.budgetLeft(startedAt));
     }
 
     if (!this.isExited) {
-      killGroup(this.child.pid, "SIGKILL");
+      this.killTree("SIGKILL");
       await this.waitForExit(this.budgetLeft(startedAt));
     }
 
@@ -639,7 +691,7 @@ export class AcpClient {
     // running. When the group is already empty (the root was its only member)
     // the signal is a no-op and the exit is the confirmation; otherwise the kill
     // is what makes the exit happen, and the wait below is what proves it.
-    killGroup(this.child.pid, "SIGKILL");
+    this.killTree("SIGKILL");
     const gone = await this.waitForExit(this.budgetLeft(startedAt));
     this.settleAll(
       gone
