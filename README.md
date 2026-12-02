@@ -165,6 +165,10 @@ Tip: point `[utility_models] smart_approve` at a small fast model — each class
 - A startup sweep reaps `vibe-acp` children left by a crashed OpenCode server, using an on-disk pid registry (`~/.local/share/opencode-vibe-acp/pids.<server-pid>-<run-id>.json`, one file per server instance, so two servers can never clobber each other's rows and a recycled pid cannot adopt a dead server's file). It verifies each recorded pid still looks like a `vibe-acp` before killing, so a recycled pid now owned by an unrelated process is dropped from the registry but spared. A `vibe-acp` you started by hand never appears in that registry and is never touched.
 - Cancelling during the ~6.5s cold start, or late in a quiet stretch, reports **cancelled**, not timed out.
 
+## License
+
+MIT, see [LICENSE](LICENSE). Parts are ported from [opencode-vibe-agent](https://github.com/PVLPM/opencode-vibe-agent) (MIT); its notice is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Development
 
 ```bash
