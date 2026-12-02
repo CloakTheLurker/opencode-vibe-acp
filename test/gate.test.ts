@@ -113,6 +113,34 @@ test("allowance: a non-vibe key scope refuses", () => {
   }
 });
 
+test("allowance: a malformed apiKey refuses — only null or a vibe-scoped key passes", () => {
+  // The gate is fail-closed: the credential must be proven to be Vibe's.
+  // Absent (null/undefined) is Vibe's own user token; a plain object with
+  // scope `vibe` is the key `vibe --setup` stores. Every other shape — a
+  // scalar, an array, an object without the right scope — leaves the
+  // credential source unknown and refuses. The regression this guards: a
+  // truthy scalar used to skip the scope check entirely and pass.
+  for (const apiKey of [
+    "unexpected",
+    7,
+    true,
+    ["scope"],
+    {},
+    { scope: null },
+    { scope: "workspace" },
+  ]) {
+    assert.throws(
+      () => decideAllowance({ ...ACCOUNT, apiKey } as AccountAnswer),
+      (err: Error) => err instanceof AllowanceRefused,
+      `expected refusal for apiKey=${JSON.stringify(apiKey)}`,
+    );
+  }
+  // The two accepted shapes still pass: Vibe's user token (absent) and the
+  // Vibe-scoped key.
+  assert.doesNotThrow(() => decideAllowance({ ...ACCOUNT, apiKey: null }));
+  assert.doesNotThrow(() => decideAllowance({ ...ACCOUNT, apiKey: { preview: "msl-…", scope: "vibe" } }));
+});
+
 test("allowance: the budget view must exist and say pay-as-you-go is off", () => {
   // Absent or malformed budget: not evidence payg is off.
   for (const budget of [undefined, null, "no" as unknown as AccountAnswer["budget"], 5 as unknown as AccountAnswer["budget"]]) {

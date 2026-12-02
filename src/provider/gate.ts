@@ -42,7 +42,7 @@ const ORGANISATION_PLAN_TITLE = "Team";
 export interface AccountAnswer {
   status?: string;
   plan?: { kind?: string; name?: string; title?: string | null } | null;
-  apiKey?: { preview?: string; scope?: string } | null;
+  apiKey?: unknown;
   budget?: { usagePercentage?: number; resetAt?: string | null; paygEnabled?: boolean | null } | null;
 }
 
@@ -114,12 +114,27 @@ export function decideAllowance(account: AccountAnswer): void {
     );
   }
 
+  // The credential is exactly one of two shapes: absent (Vibe's own user
+  // token, what a plain `vibe --setup` sign-in reports) or a Vibe-scoped key.
+  // Anything else is malformed — the credential source is unknown, so the
+  // task is refused rather than assumed to be a Vibe-allowance session. This
+  // includes scalars (a string, number or boolean is never a credential view)
+  // and arrays: the fail-closed contract is that every unknown shape refuses.
   const apiKey = account.apiKey;
-  if (apiKey && typeof apiKey === "object") {
-    if (apiKey.scope !== VIBE_KEY_SCOPE) {
-      const scope = typeof apiKey.scope === "string" ? `\`${apiKey.scope}\`` : "missing";
+  if (apiKey !== undefined && apiKey !== null) {
+    if (typeof apiKey !== "object" || Array.isArray(apiKey)) {
       throw new AllowanceRefused(
-        `vibe: Vibe reports an API key with the scope ${scope}, so the task is refused. ` +
+        `vibe: Vibe's account answer carries the credential as ${
+          Array.isArray(apiKey) ? "an array" : `a ${typeof apiKey} value`
+        }, which is not a credential view, so the task is refused — the credential source is ` +
+        "unknown, and only a Vibe-scoped key (scope `vibe`) or Vibe's own user token may run here.",
+      );
+    }
+    const scope = (apiKey as { scope?: unknown }).scope;
+    if (scope !== VIBE_KEY_SCOPE) {
+      const shown = typeof scope === "string" ? `\`${scope}\`` : "missing";
+      throw new AllowanceRefused(
+        `vibe: Vibe reports an API key with the scope ${shown}, so the task is refused. ` +
           "Only a Vibe-scoped key (scope `vibe`) — what the official `vibe --setup` sign-in stores — " +
           "or Vibe's own user token may run here; a workspace or Mistral Code key draws on another allowance.",
       );
