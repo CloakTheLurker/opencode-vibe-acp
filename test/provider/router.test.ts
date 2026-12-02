@@ -52,3 +52,19 @@ test("retiring an id that was never registered changes nothing", () => {
   assert.equal(resolve("generation-d"), first);
   retire("generation-d", first);
 });
+
+test("a reloaded copy of the router module sees the generations the other copy registered", async () => {
+  // A reload can load a fresh copy of router.ts for the new generation while the
+  // cached language model still calls the old copy: both must share one table.
+  const first = await import(`../../src/provider/router.ts?copy=${Date.now()}-a`);
+  const second = await import(`../../src/provider/router.ts?copy=${Date.now()}-b`);
+  assert.notEqual(first, second, "two separate module copies");
+  const runtime = {} as never;
+  second.register("generation-reloaded", runtime);
+  try {
+    assert.equal(first.resolve("generation-reloaded"), runtime);
+  } finally {
+    second.retire("generation-reloaded", runtime);
+  }
+  assert.equal(first.resolve("generation-reloaded"), undefined);
+});
