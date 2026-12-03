@@ -32,8 +32,15 @@ async def main() -> int:
     )
     from vibe.core.platform_auth._credentials_port import PlatformCredentialRequired
     from vibe.app_server._billing import HttpBillingGateway
+    from vibe.core.config import load_dotenv_values
 
     bootstrap_vibe_home()
+    # Load $VIBE_HOME/.env into the process environment before resolving the
+    # credential, mirroring vibe/acp/entrypoint.py. Without it the reader only
+    # sees os.environ and the system keyring, so a key stored in ~/.vibe/.env
+    # (the headless/SSH default when the system keyring is locked) is missed
+    # and the lookup reports "missing" even though `vibe-acp` itself works.
+    load_dotenv_values()
     init_harness_files_manager("user", "project")
     orchestrator = await build_default_orchestrator()
     config = orchestrator.config
