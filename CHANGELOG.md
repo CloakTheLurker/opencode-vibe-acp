@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). Releases are cut by [release-please](https://github.com/googleapis/release-please) from [Conventional Commits](https://www.conventionalcommits.org/).
+
+## [0.2.0](https://github.com/philipp-leibner/opencode-vibe-acp/compare/v0.1.0...v0.2.0) (2026-12-04)
+
+### ⚠ BREAKING CHANGES
+
+* The plugin now requires `vibe-acp` 3.2.x and refuses 3.1.x at startup. Upgrade Vibe with `uv tool upgrade mistral-vibe`.
+
+### Features
+
+* support vibe-acp 3.2.x, verified against 3.2.1 ([95c6b0f](https://github.com/philipp-leibner/opencode-vibe-acp/commit/95c6b0f))
+
+### Bug Fixes
+
+* **budget:** resolve the credential with Vibe 3.2's `default_platform_credentials`. `vibe_budget` failed with a `TypeError` on 3.2 ([83e90bb](https://github.com/philipp-leibner/opencode-vibe-acp/commit/83e90bb))
+
+### Documentation
+
+* Vibe 3.2 installs on Python 3.12 or newer, so the `--python 3.12` pin is gone ([95c6b0f](https://github.com/philipp-leibner/opencode-vibe-acp/commit/95c6b0f))
+* client-side tool delegation is still inert in vibe-acp 3.2.1 ([fac4c83](https://github.com/philipp-leibner/opencode-vibe-acp/commit/fac4c83))
+
+## [0.1.0](https://github.com/philipp-leibner/opencode-vibe-acp/commits/v0.1.0) (2026-12-03)
+
+First release, for `vibe-acp` 3.1.x.
+
+### Features
+
+* `vibe` tool: runs one self-contained task through Vibe's agent over ACP, on a warm process pool with refcounting, LRU and orphan reaping
+* `vibe_budget` tool: reads the monthly Vibe allowance through Vibe's own credential stack
+* `vibe` provider: Vibe's agent as an OpenCode model, with one persistent `vibe-acp` session per OpenCode session, model discovery, and permission relay to OpenCode
+* fail-closed allowance gate before the first prompt
+* `vibe` integration that uses Vibe's own login, connected once
+* OpenCode's own tools offered to Vibe over a loopback MCP server
+* Vibe's subagents mirrored as OpenCode child sessions
+* process-tree containment on macOS, Linux and Windows (Job Objects); CI on all three
+
+### Bug Fixes
+
+* **budget:** load `$VIBE_HOME/.env` before resolving the credential
+* Mistral API errors shortened to one readable line (HTML pages, unreadable error objects)
+* **provider:** keep the generation table on `globalThis`, so a reload cannot strand a cached model
+* **provider:** never cut a Vibe turn off client-side, and wait out a stale turn
+* **provider:** put the user's Vibe model and thinking level back after discovery
+* five rounds of review fixes to the ACP client, pool, permissions and teardown

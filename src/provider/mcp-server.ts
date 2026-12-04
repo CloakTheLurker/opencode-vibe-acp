@@ -160,7 +160,7 @@ export class McpServer {
           reply(res, id, {
             protocolVersion: asked !== undefined && VERSIONS.includes(asked) ? asked : VERSIONS[0],
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: "opencode-vibe-bridge", version: "0.1.0" },
+            serverInfo: { name: "opencode-vibe-bridge", version: "0.2.0" }, // x-release-please-version
           });
           return;
         }
