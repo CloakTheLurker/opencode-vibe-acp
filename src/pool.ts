@@ -353,7 +353,7 @@ export class VibeAgentPool {
         const version = init.agentInfo?.version;
         if (!isCompatibleAgentVersion(version)) {
           throw new Error(
-            `vibe-acp version ${version ?? "unknown"} is not supported by this plugin (expected 3.1.x). ` +
+            `vibe-acp version ${version ?? "unknown"} is not supported by this plugin (expected 3.2.x). ` +
               "Pin the plugin's verified version or update its compatibility check.",
           );
         }

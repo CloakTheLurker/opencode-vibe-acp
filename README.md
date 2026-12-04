@@ -26,16 +26,16 @@ Mistral classifies usage on its servers, so check your balances once a month any
 - Mistral Vibe, installed so that `vibe-acp` is on `PATH`:
 
   ```bash
-  uv tool install --python 3.12 mistral-vibe   # NOT 3.14: tree-sitter has no wheel > 3.12
+  uv tool install mistral-vibe
   ```
 
-  On Python newer than 3.12 the install fails while it builds `tree-sitter`. Pin the version with `--python 3.12`.
+  Vibe 3.2 needs Python 3.12 or newer. Its `tree-sitter` 0.26 ships wheels for 3.14, so the old `--python 3.12` pin is no longer needed.
 
 - A signed-in Vibe. Run `vibe --setup` once with your Vibe subscription account. The plugin uses Vibe's own credential store and never reads your key.
 
   Do **not** rely on `export MISTRAL_API_KEY`. The plugin removes `MISTRAL_API_KEY` from the environment before it starts `vibe-acp`, because a key in the environment would bill the turn to the API allowance. So an exported key alone still fails authentication. Sign in through Vibe's own store.
 
-> **Pin the version.** `vibe-acp` 3.1.x is young, and its client-side behavior changes fast. For example, client-side tool delegation stopped working in 3.1.5. At startup the plugin checks the version that the agent reports. It refuses anything outside 3.1.x with a clear error and does not quietly adapt to protocol changes. When you move to another version, update the check in `src/protocol.ts`.
+> **Pin the version.** `vibe-acp` is young, and its client-side behavior changes fast. For example, client-side tool delegation stopped working in 3.1.5. The plugin is verified against 3.2.1. At startup it checks the version that the agent reports. It refuses anything outside 3.2.x with a clear error and does not quietly adapt to protocol changes. When you move to another version, update the check in `src/protocol.ts`.
 
 ## Install
 
@@ -123,7 +123,7 @@ When Vibe starts a subagent (`agents.spawn`), the provider creates an OpenCode c
 
 The child never sends anything to Vibe. Its turn shows the subagent's work as it arrives: reasoning, tool calls with their results, and the report. The turn ends when the subagent ends, and it spends no tokens.
 
-Vibe 3.1.x sends none of this over ACP, and it does not reopen a child session. So the provider reads the transcript from Vibe's own session store (`$VIBE_HOME/logs/session/unified/<child>`). That format is private. The reader accepts only `mistral.vibe.unified-session-store/v1`, and every chunk must match its checksum. In any other case the child ends with a note and does not guess.
+Vibe 3.2.x sends none of this over ACP, and it does not reopen a child session. So the provider reads the transcript from Vibe's own session store (`$VIBE_HOME/logs/session/unified/<child>`). That format is private. The reader accepts only `mistral.vibe.unified-session-store/v1`, and every chunk must match its checksum. In any other case the child ends with a note and does not guess.
 
 When the child finishes, OpenCode passes its answer back to the parent as a new message. Vibe already has that report, so the provider records the message as delivered and does not prompt Vibe again. You cannot continue a finished child.
 
@@ -143,7 +143,7 @@ The provider refuses title generation, compaction and other utility requests. Th
 
 ### Limits to know
 
-**Picking a model or a thinking level writes to `~/.vibe/config.toml`.** In Vibe 3.1.x, ACP has no model option for a single session. Its only session option is `mode`. So a change of model or effort writes Vibe's shared config. It stays there for other Vibe clients, such as the CLI or another editor.
+**Picking a model or a thinking level writes to `~/.vibe/config.toml`.** In Vibe 3.2.x, ACP's `model` and `thinking` options do not apply to a single session. Vibe writes them to its shared config. It stays there for other Vibe clients, such as the CLI or another editor.
 
 The provider writes the value that the turn needs, and it cannot avoid touching the file. If you depend on your Vibe config, expect the provider to have set the active model and thinking level in it.
 
@@ -210,7 +210,7 @@ Vibe's own config (`~/.vibe/config.toml`) controls everything that `mode` and `p
 
 Two limits apply here:
 
-- **`permission: "deny"` only refuses requests. It does not make the session read-only.** Vibe 3.1.x runs its own file and shell tools with no sandbox and no client-side delegation. OpenCode's sandbox and diff view do not apply. Whatever Vibe's `mode` and config allow still happens. For hard boundaries, use isolation at the OS level, such as a container or a throwaway checkout.
+- **`permission: "deny"` only refuses requests. It does not make the session read-only.** The plugin offers Vibe no client-side file or terminal tools, so Vibe 3.2.x runs its own, with no sandbox. OpenCode's sandbox and diff view do not apply. Whatever Vibe's `mode` and config allow still happens. For hard boundaries, use isolation at the OS level, such as a container or a throwaway checkout.
 - **The permission bridge loses detail.** Vibe's permissions do not match OpenCode's `bash` and `edit` rules. So the bridge uses a custom action (`vibe`) with a pattern over Vibe's tool title. Rules that match nothing resolve to `ask`, so the prompt still works. But you cannot pre-approve Vibe actions with your existing OpenCode permission rules.
 
 A starting point for `~/.vibe/config.toml`:

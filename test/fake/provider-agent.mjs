@@ -14,7 +14,7 @@
 //   {
 //     "models": [{ "id": "m1", "name": "Model 1", "thinking": ["low","high"] }],
 //     "initialModels": ["m1"],        // advertised before the first model write
-//     "version": "3.1.5",             // agentInfo.version (default 3.1.5)
+//     "version": "3.2.1",             // agentInfo.version (default 3.2.1)
 //     "identity": { "id": "user-1" }, // _identity/read answer
 //     "account": { "status": "ready", "plan": { "kind": "chat", ... }, ... },
 //     "accountByModel": { "m1": { ... } },  // _account/read answer for the *current* model
@@ -562,7 +562,7 @@ async function handle(line) {
             loadSession: true,
           },
           authMethods: [],
-          agentInfo: { name: "fake-vibe", version: script.version ?? "3.1.5" },
+          agentInfo: { name: "fake-vibe", version: script.version ?? "3.2.1" },
         },
       });
       return;

@@ -1,9 +1,10 @@
 // Vibe subagents, mirrored as OpenCode child sessions.
 //
-// Vibe 3.1.x shows a subagent over ACP only as an `agents.spawn` call that returns
-// at once (its `_meta` names the child session) and a later `self.wait`; the
-// child's own steps and report never reach the client, and `session/load` refuses
-// a child ("A subagent Session cannot be resumed independently"). The transcript
+// Vibe shows a subagent over ACP only as an `agents.spawn` call whose `_meta` names
+// the child session. In 3.1.5 the call returned at once, a later `self.wait`
+// followed, the child's own steps and report never reached the client, and
+// `session/load` refused a child ("A subagent Session cannot be resumed
+// independently"). 3.2.x still streams none of the child's steps. The transcript
 // lives only in Vibe's own session store under `$VIBE_HOME/logs/session/unified/<id>`,
 // which this module reads:
 //

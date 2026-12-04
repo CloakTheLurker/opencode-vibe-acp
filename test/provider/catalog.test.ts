@@ -171,10 +171,10 @@ test("discovery: an agent that advertises no models yields an empty catalogue, n
 });
 
 test("discovery: an incompatible agent version refuses before any session", async () => {
-  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], version: "3.2.0" });
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], version: "3.3.0" });
   await assert.rejects(
     discover({ command: process.execPath, args: f.args, env: process.env }),
-    (err: Error) => err instanceof DiscoveryRefused && /3\.2\.0/.test(err.message),
+    (err: Error) => err instanceof DiscoveryRefused && /3\.3\.0/.test(err.message),
   );
   // The version gate fires after `initialize`, before any session is opened.
   assert.equal(log(f.stateDir).filter((entry) => entry.method === "session/new").length, 0);

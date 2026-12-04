@@ -115,7 +115,7 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
 
   let failure: unknown;
   // What the user's Vibe was set to before the walk below. A `model` write in
-  // Vibe 3.1.x persists to ~/.vibe/config.toml, so walking the catalogue would
+  // Vibe 3.2.x persists to ~/.vibe/config.toml, so walking the catalogue would
   // otherwise leave the user's default pinned to whichever model came last.
   let restore: Selection | undefined;
   // Set before the first `model` write is sent: once it is, the user's config
@@ -127,7 +127,7 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
     if (!isCompatibleAgentVersion(init.agentInfo?.version)) {
       throw new DiscoveryRefused(
         `vibe: discovery found agent version ${init.agentInfo?.version ?? "unknown"}, which this plugin is not ` +
-          "built for (3.1.x); no catalogue was published.",
+          "built for (3.2.x); no catalogue was published.",
       );
     }
     const opened = await client.newSession(cwd, { signal: input.signal, timeoutMs: DISCOVERY_TIMEOUT_MS });
