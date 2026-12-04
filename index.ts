@@ -39,6 +39,7 @@ import {
   STORAGE_CONNECTED,
 } from "./src/provider/config.ts";
 import { Sessions, type Bridge, type Children, type DirectorySource, type SessionStore } from "./src/provider/sessions.ts";
+import { isAgentPrompt } from "./src/provider/steering.ts";
 import { McpServer } from "./src/provider/mcp-server.ts";
 import { offer, type HostTool } from "./src/provider/tool-bridge.ts";
 import { discover, strongest, type CatalogModel, type Discovery } from "./src/provider/catalog.ts";
@@ -162,6 +163,56 @@ export default Plugin.define({
         assert: (input) => ctx.permission.assert(input as never),
       });
       register(generation, sessions);
+      // A steering message is read only before the next model call, and one Vibe
+      // turn is the whole agent run: the registry ends that run so the message can
+      // arrive, then the next step starts with it. A cancelled turn is a normal
+      // stop, never an error (sessions.ts, `steer`).
+      //
+      // The prompt hook runs for every user prompt, including one submitted while a
+      // turn is running, and its `delivery` says whether OpenCode reads it mid-turn.
+      // The map keeps the prompts that are still undelivered, so the user can move
+      // one from queue to steer afterwards: that emits no second prompt hook.
+      const pendingByUser = new Map<string, string>();
+      yield* ctx.session.hook("prompt", (event) =>
+        Effect.sync(() => {
+          if (isAgentPrompt(event.metadata)) return;
+          pendingByUser.set(event.messageID, event.sessionID);
+          if (event.delivery === "steer") sessions.steer(event.sessionID);
+        }),
+      );
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({
+            types: [
+              "session.inbox.delivery.changed",
+              "session.inbox.delivered",
+              "session.inbox.cancelled",
+              "session.deleted",
+            ],
+          })
+          .pipe(
+            Stream.runForEach((event) =>
+              Effect.sync(() => {
+                const data = (event as { data?: { inboxID?: unknown; sessionID?: unknown; delivery?: unknown } }).data;
+                if (event.type === "session.deleted") {
+                  for (const [inboxID, sessionID] of pendingByUser) {
+                    if (sessionID === data?.sessionID) pendingByUser.delete(inboxID);
+                  }
+                  return;
+                }
+                if (typeof data?.inboxID !== "string") return;
+                const sessionID = pendingByUser.get(data.inboxID);
+                if (sessionID === undefined) return;
+                if (event.type !== "session.inbox.delivery.changed") {
+                  pendingByUser.delete(data.inboxID);
+                  return;
+                }
+                if (data.delivery === "steer") sessions.steer(sessionID);
+              }),
+            ),
+            Effect.catchCause(() => Effect.void),
+          ),
+      );
       // Registered here, before anything else can fail: an activation that dies
       // during the rest of setup must not leave its runtime in the router.
       const discovery = new AbortController();
