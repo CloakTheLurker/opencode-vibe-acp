@@ -6,9 +6,11 @@
  * Method names and payload shapes follow ACP schema-v1.16.0 (protocolVersion 1),
  * which is what `vibe-acp` advertises (verified against 3.1.5 and 3.2.1).
  *
- * This client advertises no capabilities at all, so Vibe runs its own native
- * file and shell tools (3.2.x delegates them only to a client that advertises
- * `fs` or `terminal`): there is nothing to bridge and nothing to give away. The empty object is what "use your own
+ * This client advertises no capabilities at all: Vibe runs its own native file
+ * and shell tools either way. 3.2.1 has the receiving side of client-side
+ * delegation, but verified live it never sends `fs/*` or `terminal/*` even to
+ * a client that advertises both, so there is nothing to bridge and nothing to
+ * give away. The empty object is what "use your own
  * tools" looks like on the wire.
  */
 
