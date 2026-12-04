@@ -73,6 +73,10 @@ You can also copy the folder into `.opencode/plugins/vibe-acp/`. OpenCode loads 
 
 The OpenCode server's plugin watcher picks up changes to `opencode.jsonc`. A restart is the reliable way to apply them.
 
+## Versions
+
+Each release is tagged `vX.Y.Z` and listed under [Releases](https://github.com/philipp-leibner/opencode-vibe-acp/releases), with its changes in [CHANGELOG.md](CHANGELOG.md). To install a fixed version, check out its tag. The release notes name the Vibe version that each release supports.
+
 ## OpenChamber
 
 [openchamber-vibe-status](https://github.com/philipp-leibner/openchamber-vibe-status) is a companion extension for OpenChamber. It shows your Vibe allowance on the Usage page, lets you pick Vibe's default model, and gives the `vibe` provider the Mistral logo. The plugin works without it.
