@@ -358,7 +358,8 @@ export class AcpClient {
       AGENT_METHODS.initialize,
       {
         protocolVersion: 1,
-        // No capabilities at all: without `fs` or `terminal`, Vibe 3.2.x delegates nothing,
+        // No capabilities at all: Vibe 3.2.1 delegates nothing even when `fs` and
+        // `terminal` are advertised (verified live),
         // so an empty object is both accurate and the safest answer.
         clientCapabilities: {},
         clientInfo,
