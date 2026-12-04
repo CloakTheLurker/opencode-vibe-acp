@@ -2,7 +2,7 @@
 /**
  * A scriptable ACP agent for the offline test suite.
  *
- * Behaves like `vibe-acp` 3.1.5 on the small surface the plugin speaks:
+ * Behaves like `vibe-acp` 3.2.1 on the small surface the plugin speaks:
  * initialize, session/new, session/set_config_option, session/prompt,
  * session/cancel, session/close, plus session/update notifications and
  * session/request_permission requests.
@@ -21,7 +21,7 @@
  *   silent           receives a prompt and then says nothing (silence timeout)
  *   crash            exits right after receiving a prompt
  *   rpc-error        answers the prompt with a JSON-RPC error
- *   version-mismatch reports agent version 3.2.0 (compat gate)
+ *   version-mismatch reports agent version 3.3.0 (compat gate)
  *
  * Permission modifiers (comma-separated, second argument):
  *   no-title   the request carries only a toolCallId (the real wire shape)
@@ -528,7 +528,7 @@ function runTurn(id, sessionId, promptText) {
       // Some agents print diagnostics to stdout (log lines, a banner). The
       // client must skip unparsable lines and keep the turn alive; a
       // regression that fails or blocks on them would break the suite.
-      process.stdout.write("vibe 3.1.5 starting in /tmp/whatever (debug banner)\n");
+      process.stdout.write("vibe 3.2.1 starting in /tmp/whatever (debug banner)\n");
       say("Survived the banner.");
       setTimeout(() => doFinish(), 20);
       return;
@@ -591,7 +591,7 @@ function handleMessage(message) {
         agentInfo: {
           name: "vibe",
           title: "Mistral Vibe",
-          version: behavior === "version-mismatch" ? "3.2.0" : "3.1.5",
+          version: behavior === "version-mismatch" ? "3.3.0" : "3.2.1",
         },
         agentCapabilities: { sessionCapabilities: { close: {} } },
         authMethods: [{ id: "env-api-key", name: "MISTRAL_API_KEY" }],

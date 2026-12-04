@@ -147,7 +147,7 @@ export async function readVibeBudget(command?: string): Promise<VibeBudget> {
   if (!python) {
     throw new VibeAcpError(
       "vibe_budget: could not find the mistral-vibe python interpreter. Install Vibe " +
-        "(`uv tool install --python 3.12 mistral-vibe`) or set VIBE_PYTHON to the " +
+        "(`uv tool install mistral-vibe`) or set VIBE_PYTHON to the " +
         "interpreter of the installed tool.",
     );
   }

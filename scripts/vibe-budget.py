@@ -26,11 +26,9 @@ async def main() -> int:
     from vibe.core.paths import bootstrap_vibe_home
     from vibe.core.config.harness_files import init_harness_files_manager
     from vibe.core.config.default_orchestrator import build_default_orchestrator
-    from vibe.core.platform_auth import (
-        ApiKeyPlatformCredentialProvider,
-        PlatformCredentialTarget,
-    )
+    from vibe.core.platform_auth import PlatformCredentialTarget
     from vibe.core.platform_auth._credentials_port import PlatformCredentialRequired
+    from vibe.core.platform_auth._mistral import default_platform_credentials
     from vibe.app_server._billing import HttpBillingGateway
     from vibe.core.config import load_dotenv_values
 
@@ -51,7 +49,9 @@ async def main() -> int:
         return 0
 
     env_var = provider.api_key_env_var or "MISTRAL_API_KEY"
-    credentials = ApiKeyPlatformCredentialProvider(env_var, cli_oidc=True)
+    # The CLI's own choice: its OIDC sign-in when that is the active mechanism,
+    # else the API key from Vibe's store (Vibe 3.2 dropped `cli_oidc=`).
+    credentials = default_platform_credentials(env_var)
     target = PlatformCredentialTarget(base_url=provider.api_base)
     try:
         snapshot = await credentials.resolve(target)

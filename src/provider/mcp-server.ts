@@ -1,7 +1,7 @@
 // A minimal MCP server over streamable HTTP, on loopback, that hands OpenCode's
 // own tools to Vibe (the tool bridge, see `tool-bridge.ts`).
 //
-// Vibe 3.1.x takes client-supplied MCP servers in `session/new` and `session/load`
+// Vibe 3.2.x takes client-supplied MCP servers in `session/new` and `session/load`
 // (`HttpMcpServer`: name, url, headers) and talks to them with plain JSON-RPC POSTs.
 // A JSON response per request is enough: the server never streams, never pushes,
 // and keeps no MCP session, so GET (the optional server-to-client stream) answers

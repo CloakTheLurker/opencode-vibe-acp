@@ -616,7 +616,7 @@ export async function decidePermission(
 
   if (!ask) return { outcome: "cancelled" };
   const call = request.toolCall;
-  // vibe-acp 3.1.x sends the request with only a `toolCallId` (the ACP library
+  // vibe-acp 3.2.x sends the request with only a `toolCallId` (the ACP library
   // drops null fields), so the action name usually comes from the option's
   // `required_permissions` labels or from the streamed tool title — not from
   // `call.title`, which is frequently absent.
@@ -859,7 +859,7 @@ export function explainTurnError(
   if (/ENOENT|not found/i.test(message)) {
     return new VibeAcpError(
       `vibe-acp is not installed or not on PATH (${message}). Install Mistral Vibe ` +
-        "(uv tool install --python 3.12 mistral-vibe) or point VIBE_ACP_BIN at the binary.",
+        "(uv tool install mistral-vibe) or point VIBE_ACP_BIN at the binary.",
     );
   }
   if (/auth|api key|sign in|credential|401/i.test(message)) {

@@ -4,11 +4,11 @@
  * Hand-written rather than imported: ACP is a small, versioned JSON-RPC schema,
  * and pinning the pieces we speak keeps the plugin free of a runtime dependency.
  * Method names and payload shapes follow ACP schema-v1.16.0 (protocolVersion 1),
- * which is what `vibe-acp` 3.1.x advertises (verified against 3.1.5).
+ * which is what `vibe-acp` advertises (verified against 3.1.5 and 3.2.1).
  *
- * This client advertises no capabilities at all: Vibe 3.1.x runs its own native
- * file and shell tools with no client-side delegation, so there is nothing to
- * bridge and nothing to give away. The empty object is what "use your own
+ * This client advertises no capabilities at all, so Vibe runs its own native
+ * file and shell tools (3.2.x delegates them only to a client that advertises
+ * `fs` or `terminal`): there is nothing to bridge and nothing to give away. The empty object is what "use your own
  * tools" looks like on the wire.
  */
 
@@ -149,7 +149,7 @@ export interface AcpUsage {
 }
 
 /**
- * One content block of `session/prompt`. Vibe 3.1.x takes text and inline
+ * One content block of `session/prompt`. Vibe 3.2.x takes text and inline
  * base64 images; the media type is canonical lowercase and the data is
  * base64 without the `data:` prefix.
  */
@@ -236,7 +236,7 @@ export class PermissionDeniedError extends Error {
 
 /**
  * True when the agent is within the family this client is verified for.
- * 3.1.5 is the pinned target; later 3.1.x patches are accepted. A different
+ * 3.2.1 is the pinned target; other 3.2.x patches are accepted. A different
  * minor or major is a protocol-drift risk and is refused loudly.
  */
 export function isCompatibleAgentVersion(version: string | undefined): boolean {
@@ -244,5 +244,5 @@ export function isCompatibleAgentVersion(version: string | undefined): boolean {
   const parsed = parseSemver(version);
   if (!parsed) return false;
   const [major, minor] = parsed;
-  return major === 3 && minor === 1;
+  return major === 3 && minor === 2;
 }

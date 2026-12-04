@@ -1,5 +1,5 @@
 /**
- * Live smoke test against the real `vibe-acp` (pinned 3.1.x).
+ * Live smoke test against the real `vibe-acp` (pinned 3.2.x).
  *
  * Costs a few minimal Vibe turns, so it is not part of `npm test`. Run it with
  * Vibe signed in (`vibe --setup`) and a trusted working directory:
@@ -11,7 +11,7 @@
  * subdir of it.
  *
  * What it checks (the load-bearing facts from the plan's step 2):
- *   1. initialize reports a 3.1.x agent (compat gate passes).
+ *   1. initialize reports a 3.2.x agent (compat gate passes).
  *   2. a trivial prompt streams and returns non-empty text with usage > 0.
  *   3. a file-writing prompt actually writes the file, reports the tool stage
  *      and the touched path (mode smart-approve + permission approve).
@@ -67,12 +67,12 @@ async function check(name: string, fn: () => Promise<void>) {
   }
 }
 
-await check("initialize: agent reports a supported 3.1.x version", async () => {
+await check("initialize: agent reports a supported 3.2.x version", async () => {
   const { client, init } = await pool.acquire(workDir);
   void client;
   const version = init.agentInfo?.version;
   assert.ok(version, "agent version reported");
-  assert.match(version!, /^3\.1\./, `expected 3.1.x, got ${version}`);
+  assert.match(version!, /^3\.2\./, `expected 3.2.x, got ${version}`);
   assert.equal(init.protocolVersion, 1, "protocol version 1");
 });
 
