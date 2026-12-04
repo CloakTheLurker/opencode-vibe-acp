@@ -19,6 +19,9 @@ import { VibeAcpError } from "../protocol.ts";
  *   - pay-as-you-go is LITERALLY off. A budget view that is absent or
  *     malformed is not evidence that pay-as-you-go is off, so the request is
  *     refused before any prompt rather than risk billing past the allowance.
+ *     An absent view is re-read a few times first: Vibe fetches billing beside
+ *     /whoami and gives it only 2s, so a single slow read is not evidence
+ *     either. Every attempt still has to prove pay-as-you-go off.
  *
  * Everything else — missing, malformed, unknown — fails closed. The checks
  * are pure functions over the two extension answers (`_identity/read`,
@@ -57,6 +60,19 @@ export class AllowanceRefused extends VibeAcpError {
   constructor(message: string) {
     super(message);
     this.name = "AllowanceRefused";
+  }
+}
+
+/**
+ * The budget view is absent. Vibe omits it when its billing read failed or
+ * ran past its 2s grace, and also when the plan has no Vibe budget at all.
+ * The first case is transient, so {@link confirmAllowance} re-reads before it
+ * refuses; every other refusal is final on the first answer.
+ */
+export class BudgetUnconfirmed extends AllowanceRefused {
+  constructor(message: string) {
+    super(message);
+    this.name = "BudgetUnconfirmed";
   }
 }
 
@@ -143,7 +159,7 @@ export function decideAllowance(account: AccountAnswer): void {
 
   const budget = account.budget;
   if (!budget || typeof budget !== "object") {
-    throw new AllowanceRefused(
+    throw new BudgetUnconfirmed(
       "vibe: Vibe could not confirm that pay-as-you-go is off for this account, so the task is " +
         "refused before any inference. Check the account at admin.mistral.ai, confirm pay-as-you-go " +
         "is off, then retry. The account answer carried no budget view, which is what Vibe reports " +
@@ -161,5 +177,61 @@ export function decideAllowance(account: AccountAnswer): void {
       } on this Mistral account, so the task is refused — usage past the allowance would bill. ` +
         "Turn pay-as-you-go off for Vibe in the Mistral console and retry.",
     );
+  }
+}
+
+/** How many account reads a missing budget view earns before the gate refuses. */
+export const ALLOWANCE_READ_ATTEMPTS = 3;
+/** Waits between those reads: enough for a billing read that only lost a race. */
+export const ALLOWANCE_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000];
+
+/** The ACP surface the gate reads; a subset of `AcpClient`. */
+export interface AllowanceReads {
+  readIdentity(
+    sessionId: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<Record<string, unknown>>;
+  readAccount(
+    sessionId: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<Record<string, unknown>>;
+}
+
+/** Wait between account reads. Not abort-aware: the next read sees the signal. */
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * The gate's I/O: identity once, then the account until it proves the
+ * allowance, re-reading only when the budget view is absent (the one
+ * inconclusive answer a slow billing read can produce). The wait is bounded,
+ * and the last answer still has to pass {@link decideAllowance} — a retry
+ * never turns a missing budget into a pass.
+ */
+export async function confirmAllowance(
+  client: AllowanceReads,
+  sessionId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<void> {
+  requireIdentity((await client.readIdentity(sessionId, options)) as IdentityAnswer);
+  const last = ALLOWANCE_READ_ATTEMPTS - 1;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      decideAllowance((await client.readAccount(sessionId, options)) as AccountAnswer);
+      return;
+    } catch (error) {
+      if (!(error instanceof BudgetUnconfirmed) || attempt >= last) {
+        if (error instanceof BudgetUnconfirmed) {
+          const total = ALLOWANCE_RETRY_DELAYS_MS.reduce((sum, ms) => sum + ms, 0);
+          throw new AllowanceRefused(
+            `${error.message} The account was read ${ALLOWANCE_READ_ATTEMPTS} times over ` +
+              `${Math.round(total / 1000)}s and the budget view stayed absent.`,
+          );
+        }
+        throw error;
+      }
+      await pause(ALLOWANCE_RETRY_DELAYS_MS[attempt] ?? 0);
+    }
   }
 }

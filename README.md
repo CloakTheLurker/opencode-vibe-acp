@@ -133,7 +133,7 @@ When the child finishes, OpenCode passes its answer back to the parent as a new 
 
 ### A gate before the first prompt
 
-Before a session's first turn, the provider reads the account over ACP. It refuses the account unless it is on a Vibe allowance with pay-as-you-go off. Otherwise the turn would use up the API allowance. This gate always runs, because nobody can answer a question in the middle of a turn. The `vibe` tool's gate accepts `VIBE_ALLOWANCE_GATE=0` for scripts.
+Before a session's first turn, the provider reads the account over ACP. It refuses the account unless it is on a Vibe allowance with pay-as-you-go off. Otherwise the turn would use up the API allowance. This gate always runs, because nobody can answer a question in the middle of a turn. Vibe fetches the billing view beside `/whoami` and gives it two seconds; when that view is missing, the gate reads the account twice more before refusing, because one slow read is not evidence either way. Every read still has to prove pay-as-you-go off. The `vibe` tool's gate accepts `VIBE_ALLOWANCE_GATE=0` for scripts.
 
 ### No turn deadline
 

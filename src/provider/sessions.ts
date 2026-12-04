@@ -68,7 +68,7 @@ import { answer, decide, map, type AnnouncedCall, type Assert, type AssertReques
 import { TOOL_PREFIX, type McpHandler, type McpResult, type McpServerSpec } from "./mcp-server.ts";
 import { run as runTool, type Offered } from "./tool-bridge.ts";
 import { events as childEvents, isChildId, progress as childProgress, readChild } from "./subagents.ts";
-import { AllowanceRefused, decideAllowance, requireIdentity, type AccountAnswer, type IdentityAnswer } from "./gate.ts";
+import { AllowanceRefused, confirmAllowance } from "./gate.ts";
 import { readLimits, type Limits } from "./limits.ts";
 
 /** One request the plugin admits and runs. */
@@ -1156,8 +1156,7 @@ export class Sessions {
     if (entry.checkedModel === key) return;
     const sessionId = entry.vibeSessionId ?? "";
     try {
-      requireIdentity((await client.readIdentity(sessionId)) as IdentityAnswer);
-      decideAllowance((await client.readAccount(sessionId)) as AccountAnswer);
+      await confirmAllowance(client, sessionId);
     } catch (error) {
       if (live.fenced.value) throw cancelled();
       if (error instanceof Refused || error instanceof AllowanceRefused) throw error;

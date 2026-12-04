@@ -16,7 +16,7 @@ import {
 } from "./protocol.ts";
 
 export { VibeAcpError };
-import { decideAllowance, requireIdentity, AllowanceRefused, type AccountAnswer, type IdentityAnswer } from "./provider/gate.ts";
+import { confirmAllowance, AllowanceRefused } from "./provider/gate.ts";
 import type { VibeAgentPool, VibeMode, VibePermission } from "./pool.ts";
 import { condenseUpstreamError } from "./provider/redact.ts";
 
@@ -397,10 +397,7 @@ export async function runVibeTask(options: VibeRunOptions): Promise<VibeRunResul
       // refusal, not a fallback: absence of evidence that pay-as-you-go is
       // off is evidence to stop.
       try {
-        requireIdentity(
-          (await client.readIdentity(sessionId, { signal: abortController.signal })) as IdentityAnswer,
-        );
-        decideAllowance((await client.readAccount(sessionId, { signal: abortController.signal })) as AccountAnswer);
+        await confirmAllowance(client, sessionId, { signal: abortController.signal });
       } catch (error) {
         if (error instanceof AllowanceRefused) throw error;
         throw new AllowanceRefused(

@@ -8,10 +8,14 @@ import { test } from "node:test";
 import { VibeAgentPool, type VibeMode, type VibePermission } from "../src/pool.ts";
 import { runVibeTask } from "../src/vibe.ts";
 import {
+  ALLOWANCE_READ_ATTEMPTS,
   decideAllowance,
+  confirmAllowance,
   requireIdentity,
   AllowanceRefused,
+  BudgetUnconfirmed,
   type AccountAnswer,
+  type AllowanceReads,
   type IdentityAnswer,
 } from "../src/provider/gate.ts";
 
@@ -32,6 +36,7 @@ test.after(() => {
   rmSync(scratch, { recursive: true, force: true });
   delete process.env.FAKE_IDENTITY;
   delete process.env.FAKE_ACCOUNT;
+  delete process.env.FAKE_ACCOUNT_SEQUENCE;
   delete process.env.FAKE_ACCOUNT_FAIL;
 });
 
@@ -167,19 +172,91 @@ test("allowance: the budget view must exist and say pay-as-you-go is off", () =>
 });
 
 // ---------------------------------------------------------------------------
+// The I/O wrapper: identity once, then the account — re-read only while the
+// budget view is absent, and never allowed to pass on a missing view.
+// ---------------------------------------------------------------------------
+
+function stubReads(accounts: AccountAnswer[], identity: unknown = IDENTITY) {
+  let accountReads = 0;
+  let identityReads = 0;
+  const client: AllowanceReads = {
+    readIdentity: async () => {
+      identityReads += 1;
+      return identity as Record<string, unknown>;
+    },
+    readAccount: async () => {
+      const answer = accounts[Math.min(accountReads, accounts.length - 1)]!;
+      accountReads += 1;
+      return answer as Record<string, unknown>;
+    },
+  };
+  return { client, accountReads: () => accountReads, identityReads: () => identityReads };
+}
+
+test("gate: the missing budget refusal is a retryable one", () => {
+  assert.throws(
+    () => decideAllowance({ ...ACCOUNT, budget: undefined }),
+    (err: Error) => err instanceof BudgetUnconfirmed && /could not confirm/.test(err.message),
+  );
+  // A payg answer is conclusive, so it must not be mistaken for the transient case.
+  assert.throws(
+    () => decideAllowance({ ...ACCOUNT, budget: { ...ACCOUNT.budget, paygEnabled: true } }),
+    (err: Error) => err instanceof AllowanceRefused && !(err instanceof BudgetUnconfirmed),
+  );
+});
+
+test("gate: a missing budget view is re-read and passes when the next answer has it", async () => {
+  const stub = stubReads([{ ...ACCOUNT, budget: null }, ACCOUNT]);
+  await assert.doesNotReject(() => confirmAllowance(stub.client, "sess-1"));
+  assert.equal(stub.accountReads(), 2);
+  assert.equal(stub.identityReads(), 1);
+});
+
+test("gate: a budget view that stays missing refuses after the retries", async () => {
+  const stub = stubReads([{ ...ACCOUNT, budget: null }]);
+  await assert.rejects(
+    () => confirmAllowance(stub.client, "sess-1"),
+    (err: Error) =>
+      err instanceof AllowanceRefused &&
+      !(err instanceof BudgetUnconfirmed) &&
+      /could not confirm/.test(err.message) &&
+      new RegExp(`read ${ALLOWANCE_READ_ATTEMPTS} times`).test(err.message),
+  );
+  assert.equal(stub.accountReads(), ALLOWANCE_READ_ATTEMPTS);
+});
+
+test("gate: a conclusive refusal is not retried", async () => {
+  const stub = stubReads([{ ...ACCOUNT, budget: { ...ACCOUNT.budget, paygEnabled: true } }]);
+  await assert.rejects(() => confirmAllowance(stub.client, "sess-1"), /pay-as-you-go is enabled/);
+  assert.equal(stub.accountReads(), 1);
+});
+
+test("gate: a refused identity never reads the account", async () => {
+  const stub = stubReads([ACCOUNT], {});
+  await assert.rejects(() => confirmAllowance(stub.client, "sess-1"), /carries no identity/);
+  assert.equal(stub.identityReads(), 1);
+  assert.equal(stub.accountReads(), 0);
+});
+
+// ---------------------------------------------------------------------------
 // End to end through runVibeTask: the gate runs against the live child and a
 // refusal must contain no session/prompt on the wire (the marker file the
 // fake agent writes on prompt receipt is the assertion).
 // ---------------------------------------------------------------------------
 
-function gateRun<T>(env: { identity?: unknown; account?: unknown; accountFail?: boolean }, run: (pool: VibeAgentPool, cwd: string) => Promise<T>) {
+function gateRun<T>(
+  env: { identity?: unknown; account?: unknown; accountSequence?: unknown[]; accountFail?: boolean },
+  run: (pool: VibeAgentPool, cwd: string) => Promise<T>,
+) {
   delete process.env.FAKE_IDENTITY;
   delete process.env.FAKE_ACCOUNT;
+  delete process.env.FAKE_ACCOUNT_SEQUENCE;
   delete process.env.FAKE_ACCOUNT_FAIL;
   if (env.identity === "none") process.env.FAKE_IDENTITY = "none";
   else if (env.identity !== undefined) process.env.FAKE_IDENTITY = JSON.stringify(env.identity);
   if (env.account === "none") process.env.FAKE_ACCOUNT = "none";
   else if (env.account !== undefined) process.env.FAKE_ACCOUNT = JSON.stringify(env.account);
+  if (env.accountSequence !== undefined) process.env.FAKE_ACCOUNT_SEQUENCE = JSON.stringify(env.accountSequence);
   if (env.accountFail) process.env.FAKE_ACCOUNT_FAIL = "1";
 
   const cwd = mkdtempSync(join(scratch, "gate-"));
@@ -216,6 +293,29 @@ test("gate happy path: a Vibe-allowance session runs", async () => {
   const result = await promise;
   assert.match(result.text, /Echo:/);
   assert.ok(existsSync(join(cwd, ".fake-prompted")), "the prompt reached the agent");
+});
+
+test("gate: a budget view missing on the first answer is re-read, then the turn runs", async () => {
+  const { cwd, promise } = gateRun(
+    { identity: IDENTITY, accountSequence: [{ ...ACCOUNT, budget: null }, ACCOUNT] },
+    runTask,
+  );
+  const result = await promise;
+  assert.match(result.text, /Echo:/);
+  assert.ok(existsSync(join(cwd, ".fake-prompted")), "the retried gate still let the prompt through");
+});
+
+test("gate: a budget view that stays missing refuses after the retries", async () => {
+  const { cwd, promise } = gateRun(
+    { identity: IDENTITY, accountSequence: [{ ...ACCOUNT, budget: null }] },
+    runTask,
+  );
+  await assert.rejects(promise, (err: Error) => {
+    assert.match(err.message, /could not confirm/);
+    assert.match(err.message, new RegExp(`read ${ALLOWANCE_READ_ATTEMPTS} times`));
+    return true;
+  });
+  assert.ok(!existsSync(join(cwd, ".fake-prompted")), "no prompt left the client");
 });
 
 test("gate: pay-as-you-go on refuses, and nothing is sent", async () => {

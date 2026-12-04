@@ -41,6 +41,8 @@ const behavior = process.argv[2] ?? "default";
 const modifiers = new Set((process.argv[3] ?? "").split(",").filter(Boolean));
 let nextSession = 1;
 let nextPermissionId = 1000;
+/** `_account/read` count, for FAKE_ACCOUNT_SEQUENCE. */
+let accountReads = 0;
 const sessions = new Map();
 
 function send(message) {
@@ -661,6 +663,8 @@ function handleMessage(message) {
   // suite configures them per run through env: FAKE_IDENTITY / FAKE_ACCOUNT
   // are JSON answers; "none" makes the method unknown (an agent without the
   // extension); FAKE_ACCOUNT_FAIL=1 answers a JSON-RPC error instead.
+  // FAKE_ACCOUNT_SEQUENCE is a JSON array whose entries answer successive
+  // `_account/read` calls (the last one repeats), for the gate's retry tests.
   // Unset answers a signed-in default: the tool's premise is a Vibe
   // subscription account, so the 60 tool tests keep their behavior.
   if (method === "_identity/read") {
@@ -675,6 +679,12 @@ function handleMessage(message) {
   if (method === "_account/read") {
     if (process.env.FAKE_ACCOUNT_FAIL === "1") return error(id, -32000, "billing read failed");
     if (process.env.FAKE_ACCOUNT === "none") return error(id, -32601, `method not found: ${method}`);
+    if (process.env.FAKE_ACCOUNT_SEQUENCE) {
+      const answers = JSON.parse(process.env.FAKE_ACCOUNT_SEQUENCE);
+      const answer = answers[Math.min(accountReads, answers.length - 1)];
+      accountReads += 1;
+      return result(id, answer);
+    }
     return result(
       id,
       process.env.FAKE_ACCOUNT
