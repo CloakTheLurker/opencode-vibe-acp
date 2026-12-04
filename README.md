@@ -89,6 +89,14 @@ The provider does several things that the tool does not.
 
 Each OpenCode session gets its own `vibe-acp` session, and that session lives across turns. This lets Vibe's agent keep the context of the conversation instead of reading it again every time. After a plugin reload, a cached model finds the new runtime through a generation id per activation. It never reaches a runtime that was shut down.
 
+### Instructions and memory changes
+
+OpenCode sends its instructions with every request: the agent prompt, the project rules, and the memories saved for this user and this project. Vibe keeps the copy it was seeded with in its own history, so a memory saved after the seed would otherwise never reach the running session.
+
+When a request's instructions differ from the ones the session last received, the provider sends the current text once, ahead of your message, as an `<opencode-system-update>` block that says it replaces the earlier instructions. A later request whose instructions did not change sends nothing more. The fingerprint of what was last delivered is stored with the session mapping, so the same happens after a plugin restart, when the session is reopened with `session/load`.
+
+The comparison is over the whole instruction text. A change anywhere in it — a saved memory, an edited `AGENTS.md`, a project switch — costs one extra block on the next turn, not on every turn.
+
 ### Vibe's permission requests go through OpenCode
 
 When Vibe wants to run something that it gates, the provider maps the request to OpenCode's own permission actions (`shell`, `edit`, `read`, `external_directory`, …). It checks them against OpenCode's policy, which can show OpenCode's normal approval prompt.

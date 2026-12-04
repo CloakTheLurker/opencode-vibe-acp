@@ -24,6 +24,8 @@ const TRANSCRIPT_CLOSE = "</opencode-transcript>";
 interface Rendered {
   /** The whole visible prompt as one text block: the seed of a new session. */
   readonly seed: string;
+  /** The system/instruction text alone, which a resume may have to refresh. */
+  readonly system: string;
   /** Every user message, rendered in order; a later turn sends the tail. */
   readonly users: ReadonlyArray<string>;
   /** The images each user message carries, parallel to `users` (empty when none). */
@@ -181,6 +183,7 @@ function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
  */
 export function transcript(prompt: LanguageModelV3Prompt): Rendered {
   const blocks: string[] = [];
+  const systems: string[] = [];
   const users: string[] = [];
   const userImages: Array<ReadonlyArray<ImageBlock>> = [];
   const keys: string[] = [];
@@ -188,6 +191,7 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
   for (const message of prompt) {
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n");
+      systems.push(text);
       blocks.push([SYSTEM_OPEN, text, SYSTEM_CLOSE].join("\n"));
       continue;
     }
@@ -203,7 +207,32 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
       plain.push(lines.join("\n"));
     }
   }
-  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages, keys, plain };
+  return {
+    seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"),
+    system: systems.join("\n\n"),
+    users,
+    userImages,
+    keys,
+    plain,
+  };
+}
+
+/**
+ * The block a resumed or continuing session gets when OpenCode's instructions
+ * changed since it was seeded: a memory added, a project switched, a note pinned.
+ * Vibe keeps the seed in its own history, so the new instructions have to travel as
+ * a message; otherwise the old seed is all the model ever sees. It is OpenCode's
+ * text, never Vibe's, and only the change is followed by the user's own message.
+ */
+export function systemUpdate(system: string): string {
+  return [
+    "<opencode-system-update>",
+    "The OpenCode system instructions changed since this Vibe session started. The current instructions follow and replace the earlier ones.",
+    SYSTEM_OPEN,
+    system,
+    SYSTEM_CLOSE,
+    "</opencode-system-update>",
+  ].join("\n");
 }
 
 /** A later turn: every newly admitted user input, in order, as one text block. */

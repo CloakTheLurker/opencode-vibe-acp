@@ -402,6 +402,77 @@ test("the first prompt carries the system instructions and every input", async (
   await h.dispose();
 });
 
+test("changed instructions are sent once, before the next message, and not again", async () => {
+  const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }], [{ text: "third" }]] });
+  await h.drive({ prompt: systemPrompt("memory says alpha", "read the tests") });
+  assert.ok(h.prompts()[0]!.includes("<opencode-system>"));
+  // The second request carries new instructions (a memory was saved, say). Vibe
+  // keeps the old seed in its own history, so the change has to travel as a message.
+  await h.drive({
+    prompt: [{ role: "system", content: "memory says beta" }, ...conversation("read the tests", "now run them")],
+  });
+  const second = h.prompts()[1]!;
+  assert.ok(second.startsWith("<opencode-system-update>"));
+  assert.ok(second.includes("memory says beta"));
+  assert.ok(!second.includes("memory says alpha"));
+  assert.ok(second.includes("now run them"));
+  // The user's earlier message is still not re-sent: only the instructions changed.
+  assert.ok(!second.includes("<user>\nread the tests"));
+  // Unchanged instructions on the third request are not written out again.
+  await h.drive({
+    prompt: [
+      { role: "system", content: "memory says beta" },
+      ...conversation("read the tests", "now run them", "and the third"),
+    ],
+  });
+  const third = h.prompts()[2]!;
+  assert.ok(!third.includes("<opencode-system-update>"));
+  assert.ok(!third.includes("memory says beta"));
+  assert.ok(third.includes("and the third"));
+  await h.dispose();
+});
+
+test("a plugin restart with changed instructions teaches the reopened session", async () => {
+  const storage = new MemoryStorage();
+  const first = harness({ turns: [[{ text: "one" }]] }, { storage });
+  await first.drive({ prompt: systemPrompt("memory says alpha", "read the code") });
+  const row = storage.values.get(STORAGE_SESSION + "session-1") as { systemHash?: unknown };
+  assert.equal(typeof row.systemHash, "string");
+  await first.dispose();
+
+  // A new process reads the row back and reopens the session; the instructions it
+  // is handed now differ from the ones the session was seeded with.
+  const second = harness({ turns: [[{ text: "two" }]] }, { storage });
+  const result = await second.settle({
+    prompt: [
+      { role: "system", content: "memory says beta" },
+      ...conversation("read the code", "now the tests"),
+    ],
+  });
+  assert.equal(result.error, undefined);
+  assert.equal(second.entries("recv").find((entry) => entry.method === "session/load")?.sessionId, FIRST);
+  const sent = second.prompts()[0]!;
+  assert.ok(sent.startsWith("<opencode-system-update>"));
+  assert.ok(sent.includes("memory says beta"));
+  assert.ok(sent.includes("now the tests"));
+  assert.ok(!sent.includes("<user>\nread the code"));
+  await second.dispose();
+});
+
+test("a restart whose instructions did not change sends no update", async () => {
+  const storage = new MemoryStorage();
+  const first = harness({ turns: [[{ text: "one" }]] }, { storage });
+  await first.drive({ prompt: systemPrompt("memory says alpha", "read the code") });
+  await first.dispose();
+
+  const second = harness({ turns: [[{ text: "two" }]] }, { storage });
+  await second.drive({
+    prompt: [{ role: "system", content: "memory says alpha" }, ...conversation("read the code", "more")],
+  });
+  assert.ok(!second.prompts()[0]!.includes("<opencode-system-update>"));
+  await second.dispose();
+});
+
 test("after a plugin restart session/load resumes with no replay and correct usage", async () => {
   const storage = new MemoryStorage();
   seeded(storage, userPrompt("one"));

@@ -7,6 +7,7 @@ import {
   content,
   followUp,
   seedEndsWith,
+  systemUpdate,
   transcript,
 } from "../../src/provider/prompt.ts";
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
@@ -96,6 +97,34 @@ test("transcript: a non-canonical or oversized payload is not forwarded", () => 
     { role: "user", content: [{ type: "file", mediaType: "image/png", data: "AAAA=AAA" }] }, // interior padding
   ]);
   assert.equal(paddedBad.userImages[0]!.length, 0);
+});
+
+test("transcript: the system text is exposed on its own, joined when there are several", () => {
+  const prompt: LanguageModelV3Prompt = [
+    { role: "system", content: "first block" },
+    { role: "system", content: "second block" },
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+  ];
+  const r = transcript(prompt);
+  assert.equal(r.system, "first block\n\nsecond block");
+  // A prompt with no system message has none to resend.
+  const users: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
+  assert.equal(transcript(users).system, "");
+});
+
+test("systemUpdate: a tagged block that names the change and carries the current text", () => {
+  const block = systemUpdate("You are a helper, and a memory was just saved.");
+  assert.equal(
+    block,
+    [
+      "<opencode-system-update>",
+      "The OpenCode system instructions changed since this Vibe session started. The current instructions follow and replace the earlier ones.",
+      "<opencode-system>",
+      "You are a helper, and a memory was just saved.",
+      "</opencode-system>",
+      "</opencode-system-update>",
+    ].join("\n"),
+  );
 });
 
 test("followUp, seedEndsWith and NOTICE are the documented shapes", () => {

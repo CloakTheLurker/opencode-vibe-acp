@@ -61,6 +61,7 @@ import {
   content,
   followUp,
   seedEndsWith,
+  systemUpdate,
   transcript,
   type ImageBlock,
 } from "./prompt.ts";
@@ -268,6 +269,12 @@ interface Entry {
   /** The persistent ACP session, reopened with `session/load` after a restart. */
   vibeSessionId?: string;
   seen?: Seen;
+  /**
+   * The system/instruction text this Vibe session was last seeded or updated with.
+   * A later request whose instructions differ sends the new block, so a memory
+   * added or a project switched after the seed still reaches the model.
+   */
+  systemHash?: string;
   /** Cumulative counters as of `session/new` or `session/load` (ARCHITECTURE §3.6). */
   baseline?: Counts;
   /** The model whose gate passed on this ACP session. */
@@ -309,6 +316,8 @@ interface Plan {
   readonly seedSession: boolean;
   readonly restart: boolean;
   readonly seed: string;
+  /** The OpenCode system/instruction text, hashed to detect a later change. */
+  readonly system: string;
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>;
   /** The images those messages carry, parallel to `all`. */
@@ -329,6 +338,11 @@ const CANNOT_RESUME =
 
 function hash(keys: ReadonlyArray<string>): string {
   return createHash("sha256").update(JSON.stringify(keys)).digest("hex");
+}
+
+/** The fingerprint of the system/instruction text a session was last sent. */
+function systemFingerprint(system: string): string {
+  return createHash("sha256").update(system).digest("hex");
 }
 
 function seenOf(keys: ReadonlyArray<string>): Seen {
@@ -508,6 +522,7 @@ export class Sessions {
       seedSession,
       restart,
       seed: rendered.seed,
+      system: rendered.system,
       all: rendered.users,
       images: rendered.userImages,
       keys: rendered.keys,
@@ -584,6 +599,27 @@ export class Sessions {
     entry.vibeSessionId = record.vibeSessionId;
     if (isSeen(record.seen)) entry.seen = record.seen;
     if (isCount(record.messages)) entry.messages = record.messages;
+    if (typeof record.systemHash === "string" && record.systemHash.length > 0) entry.systemHash = record.systemHash;
+  }
+
+  /**
+   * One stored row (§3.1). Every write goes through here, so a field a resume needs
+   * — the instruction fingerprint among them — is never dropped by a writer that
+   * did not think about it.
+   */
+  private stored(
+    entry: Entry,
+    seen: Seen | undefined,
+    messages: number | undefined,
+    extra?: Record<string, unknown>,
+  ): Record<string, unknown> {
+    return {
+      vibeSessionId: entry.vibeSessionId,
+      ...(seen === undefined ? {} : { seen }),
+      ...(messages === undefined ? {} : { messages }),
+      ...(entry.systemHash === undefined ? {} : { systemHash: entry.systemHash }),
+      ...extra,
+    };
   }
 
   /**
@@ -600,11 +636,7 @@ export class Sessions {
     if (live.messages !== undefined) entry.messages = live.messages;
     entry.unverified = undefined;
     live.ack = this.options.store
-      .set(STORAGE_SESSION + entry.sessionID, {
-        vibeSessionId,
-        seen,
-        ...(live.messages === undefined ? {} : { messages: live.messages }),
-      })
+      .set(STORAGE_SESSION + entry.sessionID, this.stored(entry, seen, live.messages))
       .catch(() => {});
   }
 
@@ -679,12 +711,9 @@ export class Sessions {
   private async mark(entry: Entry, delivering: Seen): Promise<void> {
     if (entry.vibeSessionId === undefined) return;
     const key = STORAGE_SESSION + entry.sessionID;
-    const row: Record<string, unknown> = {
-      vibeSessionId: entry.vibeSessionId,
-      ...(entry.seen === undefined ? {} : { seen: entry.seen }),
-      ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+    const row = this.stored(entry, entry.seen, entry.messages, {
       inflight: { ...delivering, ...(entry.messages === undefined ? {} : { messages: entry.messages }) },
-    };
+    });
     try {
       await this.options.store.set(key, row);
     } catch (error) {
@@ -700,11 +729,7 @@ export class Sessions {
     if (entry.vibeSessionId === undefined) return;
     const key = STORAGE_SESSION + entry.sessionID;
     try {
-      await this.options.store.set(key, {
-        vibeSessionId: entry.vibeSessionId,
-        ...(entry.seen === undefined ? {} : { seen: entry.seen }),
-        ...(entry.messages === undefined ? {} : { messages: entry.messages }),
-      });
+      await this.options.store.set(key, this.stored(entry, entry.seen, entry.messages));
     } catch {
       // The marker stays, and the session stays refused.
     }
@@ -729,11 +754,7 @@ export class Sessions {
     if (messages !== undefined) entry.messages = messages;
     const key = STORAGE_SESSION + entry.sessionID;
     try {
-      await this.options.store.set(key, {
-        vibeSessionId: entry.vibeSessionId,
-        seen,
-        ...(messages === undefined ? {} : { messages }),
-      });
+      await this.options.store.set(key, this.stored(entry, seen, messages));
       return undefined;
     } catch (error) {
       if (options.keepMarker === true) {
@@ -783,7 +804,13 @@ export class Sessions {
       this.attested(entry, options, input);
       if (plan.restart) live.emit({ type: "text", text: NOTICE });
       const delivered = entry.seen?.count ?? 0;
-      const text = plan.seedSession ? plan.seed : followUp(plan.all.slice(delivered));
+      // Vibe keeps the seed in its own history, so a later change to OpenCode's
+      // instructions (a memory saved, a project switched) would never reach it.
+      // Send the current block once, before the user's own new message.
+      const systemChanged =
+        !plan.seedSession && plan.system.length > 0 && entry.systemHash !== systemFingerprint(plan.system);
+      const framed = plan.seedSession ? plan.seed : followUp(plan.all.slice(delivered));
+      const text = systemChanged ? `${systemUpdate(plan.system)}\n\n${framed}` : framed;
       // A prompt may carry images only when the runtime AND the selected model both
       // take them (ARCHITECTURE §3.2): the runtime's `promptCapabilities.image` says
       // nothing about whether *this* model does, so the model's catalogue entry is
@@ -832,6 +859,10 @@ export class Sessions {
       if (raced.ok) {
         response = raced.value;
         live.accepted = true;
+        // Only an accepted prompt has delivered the system block; a refusal leaves
+        // the hash where it was, so the next turn sends it again. A prompt with no
+        // system text keeps the row as it was.
+        entry.systemHash = plan.system.length === 0 ? undefined : systemFingerprint(plan.system);
       } else throw raced.error;
     } catch (error) {
       failure = error;
