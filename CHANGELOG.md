@@ -2,6 +2,13 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). Releases are cut by [release-please](https://github.com/googleapis/release-please) from [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [0.3.0](https://github.com/philipp-leibner/opencode-vibe-acp/compare/v0.2.0...v0.3.0) (2026-12-05)
+
+
+### Features
+
+* **provider:** title Vibe sessions with Vibe's own title, no second model needed ([820a7d6](https://github.com/philipp-leibner/opencode-vibe-acp/commit/820a7d686a68c4eebe1aaac792b2cd8041d5d23a))
+
 ## [0.2.0](https://github.com/philipp-leibner/opencode-vibe-acp/compare/v0.1.0...v0.2.0) (2026-12-04)
 
 ### ⚠ BREAKING CHANGES
