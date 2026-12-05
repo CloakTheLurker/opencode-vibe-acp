@@ -139,6 +139,8 @@ Before a session's first turn, the provider reads the account over ACP. It refus
 
 A provider turn is a whole run of Vibe's agent, such as a build or a test suite. It runs until Vibe answers, you press stop, or the child dies. No client-side timeout cuts it off while Vibe still works.
 
+A plugin reload does end a running turn: reloading replaces the activation, its finalizer fences the turn, and the child is retired. Editing this plugin while a Vibe session works therefore looks like the model stopping. Restart the turn after the reload.
+
 Sometimes a previous turn was cut off, and Vibe still reports it as running. The provider then cancels that turn and sends the same prompt again, for up to five seconds, while Vibe stops the old turn. Vibe accepts nothing when it refuses a prompt this way, so the retry cannot send your message twice.
 
 ### Session titles
@@ -146,6 +148,12 @@ Sometimes a previous turn was cut off, and Vibe still reports it as running. The
 A Vibe session gets its title from Vibe itself, so you need no second model for it. When the first message arrives, the session takes a short provisional title cut from that message. When the first turn ends, Vibe sends the title it generated, and the session is renamed to it. Vibe does not title every session. If it sends no title, the provisional one stays. A title you set yourself in the meantime stays too: the plugin renames only a session whose title is still the one it set. The title Vibe generates counts against the Vibe allowance, like everything else Vibe does.
 
 If you set `agents.title.model` to a model that is not Vibe, that model titles the session instead, and the plugin leaves the title alone. A request for a *different* title (OpenCode's regenerate) is refused. It would need a second Vibe session.
+
+### Steering
+
+A message you send while Vibe works is delivered before the agent's next model call, not after the run. Because one Vibe turn is the whole run, the provider ends that turn as soon as your message arrives: it cancels the prompt softly, keeps the session and everything already reported, and lets the next step start at once with your message. The cancelled step reads as a normal stop, not a failure, and says `Paused to read your message.` when Vibe had not spoken yet.
+
+Prompts that a tool or a schedule sends are not steering, and a finished subagent's report is not either: they do not cancel the turn they arrive in. A queued message waits for the turn; moving it to steer ends the turn at that point.
 
 ### Primary turns only
 

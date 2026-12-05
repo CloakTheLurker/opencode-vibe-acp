@@ -190,7 +190,9 @@ test("lastCallUsage: cached above input leaves the split unknown, not clamped", 
 test("finishReason maps Vibe's stopReasons", () => {
   assert.equal(finishReason("end_turn"), "stop");
   assert.equal(finishReason("max_tokens"), "length");
-  assert.equal(finishReason("cancelled"), "other");
+  // A cancel the stream survived is a steering stop, not a failed answer: the
+  // next step follows with the steering text.
+  assert.equal(finishReason("cancelled"), "stop");
   assert.equal(finishReason(undefined), "other");
 });
 

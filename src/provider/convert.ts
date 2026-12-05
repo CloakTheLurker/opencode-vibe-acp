@@ -315,6 +315,10 @@ export function finishReason(stopReason: string | undefined): FinishReason {
   switch (stopReason) {
     case "end_turn":
       return "stop";
+    // A cancel the turn survived (a steering message ended it early) is a normal
+    // stop: the next step follows at once, with the steering text.
+    case "cancelled":
+      return "stop";
     case "max_tokens":
       return "length";
     default:

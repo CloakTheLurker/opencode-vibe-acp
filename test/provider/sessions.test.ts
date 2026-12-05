@@ -652,6 +652,49 @@ test("a host that dies before Vibe's first notification never resends the messag
   await second;
 });
 
+// A steering message is read only before the next model call, and one Vibe turn is
+// a whole agent run. Steering therefore has to end the running turn; otherwise the
+// message waits for the run (a build, a test suite) and reads as ignored.
+test("a steering message ends the running turn, and the next step carries it", async () => {
+  const h = harness({ turns: [[{ afterMs: 5_000 }], [{ text: "b" }]] });
+  const first = h.drive({ prompt: userPrompt("one") });
+  await waitFor(() => h.entries("recv").find((entry) => entry.method === "session/prompt"));
+  assert.equal(h.sessions.steer("session-1"), true);
+
+  const parts = await first;
+  // The cancelled turn is a normal stop, so the host starts the next step instead
+  // of reporting a model failure, and the chat says why it stopped.
+  assert.equal(finish(parts)?.finishReason.unified, "stop");
+  assert.equal(text(parts), "Paused to read your message.");
+  assert.equal(h.entries("cancel").length, 1);
+
+  // The steering message arrives with the next step, once, and not again with the
+  // message that was already delivered.
+  const second = await h.drive({ prompt: conversation("one", "two") });
+  assert.equal(text(second), "b");
+  assert.equal(h.prompts().length, 2);
+  assert.ok(h.prompts()[1]!.includes("two"));
+  assert.ok(!h.prompts()[1]!.includes("one"));
+  await h.dispose();
+});
+
+// A cancel is 30 seconds of a build. A second steer must not send it twice, and a
+// steer with no live turn must not touch a later one.
+test("a steer is taken once, and only while a turn is live", async () => {
+  const h = harness({ turns: [[{ afterMs: 5_000 }], [{ text: "b" }]] });
+  assert.equal(h.sessions.steer("session-1"), false, "no turn has started");
+
+  const first = h.drive({ prompt: userPrompt("one") });
+  await waitFor(() => h.entries("recv").find((entry) => entry.method === "session/prompt"));
+  assert.equal(h.sessions.steer("session-1"), true);
+  assert.equal(h.sessions.steer("session-1"), false, "the turn already took the steer");
+  await first;
+
+  assert.equal(h.entries("cancel").length, 1);
+  assert.equal(h.sessions.steer("session-1"), false, "the turn is over");
+  await h.dispose();
+});
+
 // The marker is written through an await, so a cancel can land between the write
 // starting and finishing. Nothing is sent in that window, and the marker must not
 // be left claiming a request was admitted.

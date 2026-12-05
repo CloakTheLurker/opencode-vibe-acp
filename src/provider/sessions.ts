@@ -72,6 +72,9 @@ import { AllowanceRefused, decideAllowance, requireIdentity, type AccountAnswer,
 import { readLimits, type Limits } from "./limits.ts";
 import { isPreview, previewSource } from "./titles.ts";
 
+/** What the chat shows when a steering message ended a running turn before it spoke. */
+const STEERED_NOTICE = "Paused to read your message.";
+
 /** One request the plugin admits and runs. */
 export interface RunInput {
   sessionID: string;
@@ -249,6 +252,12 @@ interface Live {
   context?: number;
   /** Set while the prompt request is in flight, so only its own updates count. */
   prompting?: boolean;
+  /** Set when a steering message asked this turn to end, so the next step starts at once. */
+  steered?: boolean;
+  /** Set once this turn's soft cancel was sent, so a steer never cancels twice. */
+  steerSent?: boolean;
+  /** Set once any agent text arrived, so a steered turn that said nothing can say why. */
+  texted?: boolean;
   /**
    * Resolves when a cancelled turn abandons its prompt: a retired child may never
    * answer it, so the turn must not wait for a reply that cannot come (§3.5).
@@ -437,6 +446,37 @@ export class Sessions {
     await this.retire(entry, "graceful");
     await this.unroute(entry);
     if (this.entries.get(sessionID) === entry) this.entries.delete(sessionID);
+  }
+
+  /**
+   * Ends the live turn early because a steering message is waiting for it.
+   *
+   * A Vibe turn is a whole agent run, while OpenCode delivers steering input only
+   * before the agent's next model call; without this, a message sent mid-run would
+   * wait for the run (a build, a test suite) and read as ignored. The turn is
+   * cancelled softly, not fenced: the child keeps the session, only this prompt is
+   * cancelled, and what it already delivered stays recorded. The cancelled turn
+   * ends as a normal stop, so the next step begins at once with the steering text.
+   *
+   * Returns whether a live turn took the request; a turn still preparing sends its
+   * cancel once it has prompted (see `start`).
+   */
+  steer(sessionID: string): boolean {
+    const entry = this.entries.get(sessionID);
+    const live = entry?.live;
+    if (entry === undefined || live === undefined || live.steered === true) return false;
+    if (live.fenced.value || live.closing.value || live.finished.value) return false;
+    live.steered = true;
+    if (live.prompting === true) this.cancelSteer(entry, live, entry.vibeSessionId);
+    return true;
+  }
+
+  /** The one soft cancel a steered turn sends; `sessionId` is its ACP session. */
+  private cancelSteer(entry: Entry, live: Live, sessionId: string | undefined): void {
+    if (live.steerSent === true || sessionId === undefined) return;
+    live.steerSent = true;
+    this.note("turn.steered", { sessionID: live.sessionID });
+    entry.child?.cancel(sessionId);
   }
 
   /** Fences every live turn and terminates every child this object started. */
@@ -827,6 +867,9 @@ export class Sessions {
       live.prompting = true;
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live);
       live.delivered = true;
+      // A steer that arrived while this turn was still preparing could not send its
+      // cancel yet: there was no prompt to cancel. Now there is one.
+      if (live.steered === true) this.cancelSteer(entry, live, opened.sessionId);
       live.pending = pending;
       const settle = pending.then(
         (value) => ({ ok: true as const, value }),
@@ -1241,7 +1284,10 @@ export class Sessions {
         return;
       case "agent_message_chunk": {
         const text = contentOf(update);
-        if (text) live.emit({ type: "text", text });
+        if (text) {
+          live.texted = true;
+          live.emit({ type: "text", text });
+        }
         return;
       }
       case "agent_thought_chunk": {
@@ -1306,6 +1352,12 @@ export class Sessions {
         text: "The call ended without a result before the turn finished.",
         isError: true,
       });
+    }
+    // A steered turn that Vibe cancelled before it said anything would otherwise be
+    // an empty answer, which some clients show as a model failure. One line explains
+    // why it stopped; it is OpenCode's text, never Vibe's, and is not replayed.
+    if (live.steerSent === true && live.texted !== true && response.stopReason === "cancelled") {
+      live.emit({ type: "text", text: STEERED_NOTICE });
     }
     live.emit({ type: "usage", usage });
     live.emit({ type: "finish", reason: finishReason(response.stopReason), raw: response.stopReason });
