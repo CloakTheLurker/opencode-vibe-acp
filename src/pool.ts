@@ -11,6 +11,7 @@ import {
   type AcpPermissionRequest,
   type AcpSessionUpdate,
   isCompatibleAgentVersion,
+  MIN_AGENT_VERSION_LABEL,
 } from "./protocol.ts";
 
 /**
@@ -348,13 +349,15 @@ export class VibeAgentPool {
         }
 
         // The protocol is young and client-side behavior changes fast (tool
-        // delegation went inert in 3.1.5). A version we have not verified is a
-        // silent-behavior-change risk, so refuse it loudly instead of guessing.
+        // delegation went inert in 3.1.5). An older runtime is a
+        // silent-behavior-change risk, so refuse it loudly instead of guessing; a
+        // newer one is accepted, because the handshake still has to agree on the
+        // protocol version.
         const version = init.agentInfo?.version;
         if (!isCompatibleAgentVersion(version)) {
           throw new Error(
-            `vibe-acp version ${version ?? "unknown"} is not supported by this plugin (expected 3.2.x). ` +
-              "Pin the plugin's verified version or update its compatibility check.",
+            `vibe-acp version ${version ?? "unknown"} is not supported by this plugin ` +
+              `(needs ${MIN_AGENT_VERSION_LABEL} or newer). Upgrade Vibe with \`uv tool upgrade mistral-vibe\`.`,
           );
         }
 

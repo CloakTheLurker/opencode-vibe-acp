@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { discover, DiscoveryRefused, type CatalogModel, type Discovery } from "../../src/provider/catalog.ts";
+import { discover, DiscoveryOutdated, DiscoveryRefused, type CatalogModel, type Discovery } from "../../src/provider/catalog.ts";
 import type { Limits } from "../../src/provider/limits.ts";
 import { catalogUpdate } from "../../index.ts";
 import { CATALOG_VERSION } from "../../src/provider/config.ts";
@@ -170,14 +170,26 @@ test("discovery: an agent that advertises no models yields an empty catalogue, n
   assert.deepEqual(catalog, []);
 });
 
-test("discovery: an incompatible agent version refuses before any session", async () => {
-  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], version: "3.3.0" });
+test("discovery: a runtime older than 3.2.0 refuses before any session, as DiscoveryOutdated", async () => {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], version: "3.1.5" });
   await assert.rejects(
     discover({ command: process.execPath, args: f.args, env: process.env }),
-    (err: Error) => err instanceof DiscoveryRefused && /3\.3\.0/.test(err.message),
+    (err: Error) =>
+      err instanceof DiscoveryOutdated &&
+      /older than 3\.2\.0/.test(err.message) &&
+      (err as DiscoveryOutdated).version === "3.1.5",
   );
   // The version gate fires after `initialize`, before any session is opened.
   assert.equal(log(f.stateDir).filter((entry) => entry.method === "session/new").length, 0);
+});
+
+test("discovery: a runtime newer than the pin is accepted", async () => {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], version: "3.3.0" });
+  const { models } = await discover({ command: process.execPath, args: f.args, env: process.env });
+  assert.deepEqual(
+    models.map((model) => model.id),
+    MODELS.map((model) => model.id),
+  );
 });
 
 test("discovery: an already-aborted discovery does not run", async () => {

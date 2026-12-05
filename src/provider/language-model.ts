@@ -31,7 +31,8 @@ import {
 } from "./config.ts";
 import type { RunInput, Sessions } from "./sessions.ts";
 import { resolve } from "./router.ts";
-import { make as converter } from "./convert.ts";
+import { make as converter, EMPTY_USAGE } from "./convert.ts";
+import { placeholderReply } from "./placeholder.ts";
 import { condenseUpstreamError } from "./redact.ts";
 
 /**
@@ -62,6 +63,10 @@ export class VibeLanguageModel implements LanguageModelV3 {
   }
 
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
+    // A placeholder model answers where the runtime would be: its reply is the
+    // command that fixes the install, and nothing reaches Vibe (placeholder.ts).
+    const notice = placeholderReply(this.modelId);
+    if (notice !== undefined) return { stream: noticeStream(notice) };
     const abort = new AbortController();
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal;
     const routed = route(options.headers ?? {});
@@ -148,6 +153,20 @@ function refuse(headers: Record<string, string | undefined>): string | undefined
   }
   if (!headers[AGENT_HEADER]) return "vibe: the request carries no agent binding, so it is refused";
   return undefined;
+}
+
+/** A placeholder model's whole answer: one text block, then a normal finish. */
+function noticeStream(text: string): ReadableStream<LanguageModelV3StreamPart> {
+  return new ReadableStream<LanguageModelV3StreamPart>({
+    start: (start) => {
+      start.enqueue({ type: "stream-start", warnings: [] });
+      start.enqueue({ type: "text-start", id: "text-1" });
+      start.enqueue({ type: "text-delta", id: "text-1", delta: text });
+      start.enqueue({ type: "text-end", id: "text-1" });
+      start.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage: EMPTY_USAGE });
+      start.close();
+    },
+  });
 }
 
 /** A request that never runs: one error part and one finish, then the end. */

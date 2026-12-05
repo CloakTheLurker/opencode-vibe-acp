@@ -15,6 +15,8 @@ import { join } from "node:path";
 import { AcpClient } from "../acp-client.ts";
 import {
   isCompatibleAgentVersion,
+  parseSemver,
+  MIN_AGENT_VERSION_LABEL,
   supportsImageInput,
   type AcpConfigOption,
   type AcpInitializeResult,
@@ -59,6 +61,24 @@ export class DiscoveryRefused extends Error {
   constructor(message: string) {
     super(message);
     this.name = "DiscoveryRefused";
+  }
+}
+
+/**
+ * A runtime this plugin is too new for: it reports a version below
+ * {@link MIN_AGENT_VERSION_LABEL}. Kept apart from the other refusals because the
+ * caller can tell the user the exact fault and still show a model that says how to
+ * upgrade, where a network or teardown failure must not replace a working catalogue.
+ */
+export class DiscoveryOutdated extends DiscoveryRefused {
+  readonly version: string;
+  constructor(version: string) {
+    super(
+      `vibe: discovery found agent version ${version}, which is older than ${MIN_AGENT_VERSION_LABEL}; ` +
+        "no catalogue was published.",
+    );
+    this.name = "DiscoveryOutdated";
+    this.version = version;
   }
 }
 
@@ -124,10 +144,14 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
   try {
     if (input.signal?.aborted) throw new DiscoveryRefused("vibe: discovery was stopped");
     const init = await client.initialize(CLIENT_INFO, { signal: input.signal, timeoutMs: DISCOVERY_TIMEOUT_MS });
-    if (!isCompatibleAgentVersion(init.agentInfo?.version)) {
+    const reported = init.agentInfo?.version;
+    if (!isCompatibleAgentVersion(reported)) {
+      // A version we can read but that is below the floor is the one case the
+      // caller can act on: it becomes the placeholder that names the upgrade.
+      if (reported !== undefined && parseSemver(reported) !== null) throw new DiscoveryOutdated(reported);
       throw new DiscoveryRefused(
-        `vibe: discovery found agent version ${init.agentInfo?.version ?? "unknown"}, which this plugin is not ` +
-          "built for (3.2.x); no catalogue was published.",
+        `vibe: discovery found agent version ${reported ?? "unknown"}, which this plugin cannot read; ` +
+          "no catalogue was published.",
       );
     }
     const opened = await client.newSession(cwd, { signal: input.signal, timeoutMs: DISCOVERY_TIMEOUT_MS });

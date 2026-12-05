@@ -23,7 +23,7 @@ Mistral classifies usage on its servers, so check your balances once a month any
 - OpenCode v2 with the shared plugin server. The plugin source is TypeScript, and OpenCode loads it with its own runtime. The plugin never starts `node` itself. Its child process is `vibe-acp`, a Python script.
 - macOS, Linux or Windows. CI runs the test suite on all three. On Windows, OpenCode's runtime (Bun) provides the Job Object containment described under "Limits to know". Without it, a stop falls back to `taskkill /T`.
 - Node ≥ 22.18 for `npm test` and for type stripping of the `.ts` sources. Older 22.x versions need `--experimental-strip-types`.
-- Mistral Vibe, installed so that `vibe-acp` is on `PATH`:
+- Mistral Vibe 3.2.0 or newer, installed so that `vibe-acp` is on `PATH`:
 
   ```bash
   uv tool install mistral-vibe
@@ -35,7 +35,11 @@ Mistral classifies usage on its servers, so check your balances once a month any
 
   Do **not** rely on `export MISTRAL_API_KEY`. The plugin removes `MISTRAL_API_KEY` from the environment before it starts `vibe-acp`, because a key in the environment would bill the turn to the API allowance. So an exported key alone still fails authentication. Sign in through Vibe's own store.
 
-> **Pin the version.** `vibe-acp` is young, and its client-side behavior changes fast. For example, client-side tool delegation stopped working in 3.1.5. The plugin is verified against 3.2.1. At startup it checks the version that the agent reports. It refuses anything outside 3.2.x with a clear error and does not quietly adapt to protocol changes. When you move to another version, update the check in `src/protocol.ts`.
+> **Runtime versions.** The plugin is verified against `vibe-acp` 3.2.1 and accepts any newer runtime. A build that reports 3.2.0 or later is used as it is, and the ACP handshake still has to agree on the protocol version. Anything older is refused with a clear message instead of quietly adapted to. `src/protocol.ts` holds the floor.
+
+### When Vibe is missing or too old
+
+The provider does not vanish from the picker. It shows one model, `Vibe not installed — read the fix` or `Vibe 3.1.5 is too old — read the fix`, and that model's reply names the command that fixes it: `uv tool install mistral-vibe`, or `uv tool upgrade mistral-vibe`. Nothing is sent to Vibe. The next start replaces the placeholder with the real models once the runtime is installed and current.
 
 ## Install
 
@@ -160,6 +164,8 @@ Prompts that a tool or a schedule sends are not steering, and a finished subagen
 The provider refuses compaction and other utility requests. The error names the setting to change: set `agents.compaction.model` to a model that is not Vibe. Vibe compacts its own context.
 
 ### Limits to know
+
+**A runtime replaced under a cached model list is noticed at the next discovery.** Discovery runs when the cache is missing or older than six hours, and a missing `vibe-acp` is checked on every start. A runtime downgraded below 3.2.0 while a fresh cache is served is therefore replaced by the placeholder at the next discovery, not at once.
 
 **Picking a model or a thinking level writes to `~/.vibe/config.toml`.** In Vibe 3.2.x, ACP's `model` and `thinking` options do not apply to a single session. Vibe writes them to its shared config. It stays there for other Vibe clients, such as the CLI or another editor.
 

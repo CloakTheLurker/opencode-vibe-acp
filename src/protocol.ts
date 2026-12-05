@@ -237,14 +237,24 @@ export class PermissionDeniedError extends Error {
 }
 
 /**
- * True when the agent is within the family this client is verified for.
- * 3.2.1 is the pinned target; other 3.2.x patches are accepted. A different
- * minor or major is a protocol-drift risk and is refused loudly.
+ * The oldest runtime this client is built for. 3.2.1 is what it is verified
+ * against; any newer one is accepted, because a runtime newer than the pin is
+ * the user's to install and the protocol handshake below still says whether the
+ * wire speaks what this client speaks.
  */
+export const MIN_AGENT_VERSION: readonly [number, number, number] = [3, 2, 0];
+
+/** {@link MIN_AGENT_VERSION} as it is written in a message. */
+export const MIN_AGENT_VERSION_LABEL = MIN_AGENT_VERSION.join(".");
+
+/** True when the agent is at least {@link MIN_AGENT_VERSION}. */
 export function isCompatibleAgentVersion(version: string | undefined): boolean {
   if (!version) return false;
   const parsed = parseSemver(version);
   if (!parsed) return false;
-  const [major, minor] = parsed;
-  return major === 3 && minor === 2;
+  const [major, minor, patch] = parsed;
+  const [minMajor, minMinor, minPatch] = MIN_AGENT_VERSION;
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
 }

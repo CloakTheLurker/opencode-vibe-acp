@@ -23,6 +23,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { VibeAgentPool } from "../src/pool.ts";
+import { isCompatibleAgentVersion } from "../src/protocol.ts";
 import { runVibeTask, VibeAcpError } from "../src/vibe.ts";
 
 function findTrustedDir(): string | undefined {
@@ -67,12 +68,12 @@ async function check(name: string, fn: () => Promise<void>) {
   }
 }
 
-await check("initialize: agent reports a supported 3.2.x version", async () => {
+await check("initialize: agent reports a supported version (3.2.0 or newer)", async () => {
   const { client, init } = await pool.acquire(workDir);
   void client;
   const version = init.agentInfo?.version;
   assert.ok(version, "agent version reported");
-  assert.match(version!, /^3\.2\./, `expected 3.2.x, got ${version}`);
+  assert.equal(isCompatibleAgentVersion(version), true, `expected 3.2.0 or newer, got ${version}`);
   assert.equal(init.protocolVersion, 1, "protocol version 1");
 });
 

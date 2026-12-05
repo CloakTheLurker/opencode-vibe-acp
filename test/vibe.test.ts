@@ -456,13 +456,16 @@ test("version gate: unknown agent version is refused loudly", async () => {
   await pool.disposeAll();
 });
 
-test("isCompatibleAgentVersion: 3.2.x yes, others no", () => {
+test("isCompatibleAgentVersion: 3.2.0 and newer, nothing older", () => {
+  assert.equal(isCompatibleAgentVersion("3.2.0"), true);
   assert.equal(isCompatibleAgentVersion("3.2.1"), true);
-  assert.equal(isCompatibleAgentVersion("3.2.9"), true);
+  assert.equal(isCompatibleAgentVersion("3.3.0"), true);
+  assert.equal(isCompatibleAgentVersion("4.0.0"), true);
   assert.equal(isCompatibleAgentVersion("3.1.5"), false);
-  assert.equal(isCompatibleAgentVersion("3.3.0"), false);
   assert.equal(isCompatibleAgentVersion("3.0.4"), false);
+  assert.equal(isCompatibleAgentVersion("2.9.9"), false);
   assert.equal(isCompatibleAgentVersion(undefined), false);
+  assert.equal(isCompatibleAgentVersion("not-a-version"), false);
   assert.deepEqual(parseSemver("3.1.5"), [3, 1, 5]);
 });
 
