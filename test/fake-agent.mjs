@@ -21,7 +21,7 @@
  *   silent           receives a prompt and then says nothing (silence timeout)
  *   crash            exits right after receiving a prompt
  *   rpc-error        answers the prompt with a JSON-RPC error
- *   version-mismatch reports agent version 3.3.0 (compat gate)
+ *   version-mismatch reports agent version 3.1.5 (below the compat floor)
  *
  * Permission modifiers (comma-separated, second argument):
  *   no-title   the request carries only a toolCallId (the real wire shape)
@@ -591,7 +591,7 @@ function handleMessage(message) {
         agentInfo: {
           name: "vibe",
           title: "Mistral Vibe",
-          version: behavior === "version-mismatch" ? "3.3.0" : "3.2.1",
+          version: behavior === "version-mismatch" ? "3.1.5" : "3.2.1",
         },
         agentCapabilities: { sessionCapabilities: { close: {} } },
         authMethods: [{ id: "env-api-key", name: "MISTRAL_API_KEY" }],

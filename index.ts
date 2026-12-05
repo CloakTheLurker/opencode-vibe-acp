@@ -43,7 +43,8 @@ import { isAgentPrompt } from "./src/provider/steering.ts";
 import { McpServer } from "./src/provider/mcp-server.ts";
 import { TitleRelay, type TitleEvent } from "./src/provider/titles.ts";
 import { offer, type HostTool } from "./src/provider/tool-bridge.ts";
-import { discover, strongest, type CatalogModel, type Discovery } from "./src/provider/catalog.ts";
+import { discover, DiscoveryOutdated, strongest, type CatalogModel, type Discovery } from "./src/provider/catalog.ts";
+import { forgetRuntimeFailure, noteRuntimeFailure, placeholderModel } from "./src/provider/placeholder.ts";
 import { readLimits } from "./src/provider/limits.ts";
 import { locate } from "./src/provider/locate.ts";
 import { VibeLanguageModel } from "./src/provider/language-model.ts";
@@ -241,10 +242,16 @@ export default Plugin.define({
       );
 
       const cached = yield* Effect.promise(() => readCache(ctx));
-      let catalog: CatalogModel[] = [...(cached?.models ?? [])];
+      // No runtime at all: instead of a provider with no models — which drops out
+      // of the picker and looks uninstalled — publish one model whose reply is the
+      // install command (placeholder.ts). A found runtime is never overridden by a
+      // cache entry that happens to be missing.
+      if (!binary) noteRuntimeFailure({ kind: "missing" });
+      const placeholder = placeholderModel();
+      let catalog: CatalogModel[] = placeholder ? [placeholder] : [...(cached?.models ?? [])];
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
-      let image = cached?.image === true;
+      let image = placeholder ? false : cached?.image === true;
       yield* ctx.provider.transform((editor) => {
         editor.add({
           info: {
@@ -319,15 +326,41 @@ export default Plugin.define({
       // controller is aborted by the finalizer above (which also joins it).
       const refresh = Effect.gen(function* () {
         if (!binary) return;
-        const discovered: Discovery = yield* Effect.promise(() =>
-          discover({
-            command: binary,
-            ...(args ? { args: [...args] } : {}),
-            env,
-            limits: readLimits({ env }),
-            signal: discovery.signal,
-          }),
-        );
+        // Discovery's refusals are read as values: a runtime that is merely too old
+        // is a case the provider answers with a model, not a failure of activation.
+        const outcome = yield* Effect.promise(async () => {
+          try {
+            const value = await discover({
+              command: binary,
+              ...(args ? { args: [...args] } : {}),
+              env,
+              limits: readLimits({ env }),
+              signal: discovery.signal,
+            });
+            return { ok: true as const, value };
+          } catch (error) {
+            return { ok: false as const, error };
+          }
+        });
+        if (!outcome.ok) {
+          if (!(outcome.error instanceof DiscoveryOutdated)) return;
+          // Publish the one model that names the upgrade, and drop the cache so a
+          // later activation looks again instead of serving a list this runtime
+          // cannot run.
+          noteRuntimeFailure({ kind: "outdated", version: outcome.error.version });
+          const only = placeholderModel();
+          const models = only ? [only] : [];
+          const changed = JSON.stringify(models) !== JSON.stringify(catalog);
+          catalog = models;
+          image = false;
+          // Publish before the cache is touched: a failed removal must not cost the
+          // one model that tells the user what to do.
+          if (changed) yield* ctx.provider.reload();
+          yield* ctx.storage.remove(STORAGE_CATALOG);
+          return;
+        }
+        forgetRuntimeFailure();
+        const discovered: Discovery = outcome.value;
         // A successful discovery ALWAYS rewrites the cache with a fresh
         // `fetched`, even when the content is unchanged: without that, a cache
         // past the TTL whose content never changes would re-discover on every
