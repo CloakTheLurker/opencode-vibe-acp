@@ -141,9 +141,15 @@ A provider turn is a whole run of Vibe's agent, such as a build or a test suite.
 
 Sometimes a previous turn was cut off, and Vibe still reports it as running. The provider then cancels that turn and sends the same prompt again, for up to five seconds, while Vibe stops the old turn. Vibe accepts nothing when it refuses a prompt this way, so the retry cannot send your message twice.
 
+### Session titles
+
+A Vibe session gets its title from Vibe itself, so you need no second model for it. When the first message arrives, the session takes a short provisional title cut from that message. When the first turn ends, Vibe sends the title it generated, and the session is renamed to it. Vibe does not title every session. If it sends no title, the provisional one stays. A title you set yourself in the meantime stays too: the plugin renames only a session whose title is still the one it set. The title Vibe generates counts against the Vibe allowance, like everything else Vibe does.
+
+If you set `agents.title.model` to a model that is not Vibe, that model titles the session instead, and the plugin leaves the title alone. A request for a *different* title (OpenCode's regenerate) is refused. It would need a second Vibe session.
+
 ### Primary turns only
 
-The provider refuses title generation, compaction and other utility requests. The error names the setting to change: set `agents.title.model` and `agents.compaction.model` to a model that is not Vibe. Vibe keeps its own title and compaction.
+The provider refuses compaction and other utility requests. The error names the setting to change: set `agents.compaction.model` to a model that is not Vibe. Vibe compacts its own context.
 
 ### Limits to know
 

@@ -70,6 +70,7 @@ import { run as runTool, type Offered } from "./tool-bridge.ts";
 import { events as childEvents, isChildId, progress as childProgress, readChild } from "./subagents.ts";
 import { AllowanceRefused, decideAllowance, requireIdentity, type AccountAnswer, type IdentityAnswer } from "./gate.ts";
 import { readLimits, type Limits } from "./limits.ts";
+import { isPreview, previewSource } from "./titles.ts";
 
 /** One request the plugin admits and runs. */
 export interface RunInput {
@@ -147,6 +148,8 @@ export interface SessionOptions {
   readonly mirrorIdleMs?: number;
   /** Hands OpenCode's own tools to Vibe; absent, Vibe has only its own. */
   readonly bridge?: Bridge;
+  /** Receives the titles Vibe announces for a session (`titles.ts`); absent, they are dropped. */
+  readonly titles?: (sessionID: string, title: string) => void;
   readonly store: SessionStore;
   /** The public Effect assertion, `ctx.permission.assert`. */
   readonly assert: Assert;
@@ -165,6 +168,8 @@ export interface SessionOptions {
   readonly limits?: Limits;
 }
 
+/** How many sent prompts are kept to recognise Vibe's preview of one. */
+const SENT_PROMPTS_KEPT = 4;
 /** How long `session/cancel` gets before the tree is retired. */
 const CANCEL_SETTLE_MS = 5_000;
 /** How often a prompt refused for a still-running turn is re-sent after the cancel. */
@@ -267,6 +272,8 @@ interface Entry {
   unconfirmed?: { readonly client: AcpClient; readonly note: string };
   /** The persistent ACP session, reopened with `session/load` after a restart. */
   vibeSessionId?: string;
+  /** The starts of the prompts sent to Vibe, newest last: Vibe's previews of them are not titles. */
+  sentPrompts?: string[];
   seen?: Seen;
   /** Cumulative counters as of `session/new` or `session/load` (ARCHITECTURE §3.6). */
   baseline?: Counts;
@@ -883,6 +890,9 @@ export class Sessions {
     prompt: ReadonlyArray<AcpPromptBlock>,
     live: Live,
   ): Promise<AcpPromptResult> {
+    const sent = (entry.sentPrompts ??= []);
+    sent.push(previewSource(prompt.map((block) => (block.type === "text" ? block.text : "")).join("\n")));
+    if (sent.length > SENT_PROMPTS_KEPT) sent.splice(0, sent.length - SENT_PROMPTS_KEPT);
     const send = () => client.promptBlocks(sessionId, [...prompt], { timeoutMs: 0 });
     try {
       return await send();
@@ -1199,6 +1209,16 @@ export class Sessions {
     }
     if (entry.loading) {
       this.replay(entry, update as Record<string, unknown> & { sessionUpdate?: string });
+      return;
+    }
+    if (update.sessionUpdate === "session_info_update") {
+      // Vibe's own title for the session, on its own schedule (also after a turn). Its
+      // preview of the prompt it was sent is not one: that is the plugin's wrapper.
+      const title = update.title;
+      if (typeof title !== "string") return;
+      const preview = isPreview(title, entry.sentPrompts ?? []);
+      this.note("title.announced", { sessionID: entry.sessionID, preview });
+      if (!preview) this.options.titles?.(entry.sessionID, title);
       return;
     }
     if (update.sessionUpdate === "config_option_update") {

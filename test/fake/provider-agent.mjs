@@ -43,10 +43,13 @@
 //     "usage": { "promptTokens": 10, "completionTokens": 2 },
 //     "usages": [ { ... } ],           // one PromptResponse.usage per prompt, in order
 //     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
+//     "titlesAfter": ["Title", ...]    // a session_info_update after that turn's reply
 //   }
 //
 // Step shape:
 //   { "text": "..." } | { "thought": "..." }
+//   { "sessionTitle": "..." }          // a session_info_update; "$preview" sends the start
+//                                     // of the prompt received, as Vibe's preview does
 //   { "accept": "...", "messageId": "u1" }  // the user's own message, as Vibe
 //                                     journals it when it accepts a prompt and
 //                                     replays it on `session/load`
@@ -172,6 +175,9 @@ function requestClient(method, params) {
   });
 }
 
+/** The text of the last `session/prompt`, for a scripted preview. */
+let lastPromptText = "";
+
 function delay(ms) {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
@@ -287,6 +293,15 @@ async function runSteps(steps, sessionId, promptId) {
     }
     if (step.thought !== undefined) {
       update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: step.thought } }, sessionId);
+      continue;
+    }
+    if (step.sessionTitle !== undefined) {
+      // "$preview" is what Vibe shows before it has a title: the start of the prompt it got.
+      const title =
+        step.sessionTitle === "$preview"
+          ? `${lastPromptText.replace(/\s+/g, " ").trim().slice(0, 60)}…`
+          : step.sessionTitle;
+      update({ sessionUpdate: "session_info_update", title, updatedAt: new Date().toISOString() }, sessionId);
       continue;
     }
     if (step.accept !== undefined) {
@@ -682,6 +697,7 @@ async function handle(line) {
           sessionId,
         );
       }
+      lastPromptText = (params.prompt ?? []).map((block) => block.text ?? "").join("\n");
       const turn = counter("turn-index");
       const stopReason = await runSteps(script.turns?.[turn] ?? [], sessionId, id);
       if (script.onCancel === "hang" && cancelled) {
@@ -694,6 +710,12 @@ async function handle(line) {
       const usage =
         scripted === null ? undefined : (scripted ?? { inputTokens: 11, outputTokens: 3, totalTokens: 14 });
       send({ id, result: { stopReason, ...(usage === undefined ? {} : { usage }) } });
+      // Vibe 3.2 announces its generated title right after the turn has ended.
+      const titled = script.titlesAfter?.[turn];
+      if (typeof titled === "string") {
+        await delay(10);
+        update({ sessionUpdate: "session_info_update", title: titled, updatedAt: new Date().toISOString() }, sessionId);
+      }
       return;
     }
     case "session/cancel": {
