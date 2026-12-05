@@ -123,6 +123,8 @@ export interface HarnessOptions {
   readonly bridge?: Bridge;
   /** Mirrors Vibe's subagents as child sessions. */
   readonly children?: Children;
+  /** Receives the titles Vibe announces. */
+  readonly titles?: (sessionID: string, title: string) => void;
   readonly mirrorPollMs?: number;
   readonly mirrorIdleMs?: number;
 }
@@ -188,6 +190,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     store: storage,
     ...(options.bridge === undefined ? {} : { bridge: options.bridge }),
     ...(options.children === undefined ? {} : { children: options.children }),
+    ...(options.titles === undefined ? {} : { titles: options.titles }),
     ...(options.mirrorPollMs === undefined ? {} : { mirrorPollMs: options.mirrorPollMs }),
     ...(options.mirrorIdleMs === undefined ? {} : { mirrorIdleMs: options.mirrorIdleMs }),
     assert: options.assert ?? allowing(assertions),

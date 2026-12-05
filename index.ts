@@ -40,6 +40,7 @@ import {
 } from "./src/provider/config.ts";
 import { Sessions, type Bridge, type Children, type DirectorySource, type SessionStore } from "./src/provider/sessions.ts";
 import { McpServer } from "./src/provider/mcp-server.ts";
+import { TitleRelay, type TitleEvent } from "./src/provider/titles.ts";
 import { offer, type HostTool } from "./src/provider/tool-bridge.ts";
 import { discover, strongest, type CatalogModel, type Discovery } from "./src/provider/catalog.ts";
 import { readLimits } from "./src/provider/limits.ts";
@@ -147,16 +148,29 @@ export default Plugin.define({
           await Effect.runPromise(ctx.session.prompt({ sessionID, text } as never));
         },
       };
+      // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
+      // on stderr, which OpenCode's server log captures.
+      const note = env.VIBE_AGENT_DEBUG
+        ? (event: string, data?: Record<string, unknown>) => console.error(`[vibe-agent] ${event} ${JSON.stringify(data ?? {})}`)
+        : undefined;
+      // Vibe's own session titles, handed to OpenCode instead of a second model (titles.ts).
+      const titles = new TitleRelay({
+        get: async (sessionID) => {
+          const session = await Effect.runPromise(ctx.session.get({ sessionID } as never));
+          const title = (session as { title?: unknown }).title;
+          return typeof title === "string" ? title : undefined;
+        },
+        set: async (sessionID, title) => {
+          await Effect.runPromise(ctx.session.update({ sessionID, title } as never));
+        },
+      }, note);
       const sessions = new Sessions({
         bridge,
         children,
+        titles: (sessionID, title) => void titles.offer(sessionID, title),
         launcher: { binary, ...(args ? { args } : {}), env },
         store,
-        // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
-        // on stderr, which OpenCode's server log captures.
-        ...(env.VIBE_AGENT_DEBUG
-          ? { note: (event: string, data?: Record<string, unknown>) => console.error(`[vibe-agent] ${event} ${JSON.stringify(data ?? {})}`) }
-          : {}),
+        ...(note ? { note } : {}),
         directory,
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) => ctx.permission.assert(input as never),
@@ -226,6 +240,10 @@ export default Plugin.define({
       // travel as provider-scoped headers. The session id is core's own (§3.3).
       yield* ctx.session.hook("model.request", modelRequest(generation), { providerID: PROVIDER_ID });
 
+      // A first title is cut from the first message, so OpenCode does not ask Vibe
+      // for it; Vibe's own title replaces it when the turn ends (titles.ts).
+      yield* ctx.session.hook("title", titleHook(titles), { providerID: PROVIDER_ID });
+
       // Vibe's own runtime owns retries; replaying a whole turn here could repeat
       // an effect whose result never arrived (§3.5).
       yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID });
@@ -238,6 +256,7 @@ export default Plugin.define({
               Effect.promise(async () => {
                 const data = (event as { data?: { sessionID?: string } }).data;
                 if (!data?.sessionID) return;
+                titles.forget(data.sessionID);
                 await sessions.stop(data.sessionID, "session deleted");
               }),
             ),
@@ -402,6 +421,11 @@ export function modelRequest(generation: string): (event: ModelRequestEvent) => 
       event.headers[AGENT_HEADER] = event.agent;
       event.headers[ROUTE_HEADER] = generation;
     });
+}
+
+/** The `title` hook: a provisional title from the first message (`titles.ts`). */
+export function titleHook(titles: TitleRelay): (event: TitleEvent) => Effect.Effect<void> {
+  return (event) => Effect.sync(() => titles.hook(event));
 }
 
 /** The retry veto: a Vibe turn is never replayed by the host (ARCHITECTURE §3.5). */
