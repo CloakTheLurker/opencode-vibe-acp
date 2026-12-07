@@ -67,6 +67,7 @@ import {
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest, type Check } from "./permission.ts";
 import { TOOL_PREFIX, type McpHandler, type McpResult, type McpServerSpec } from "./mcp-server.ts";
 import { run as runTool, type Offered } from "./tool-bridge.ts";
+import { exclusive } from "./running.ts";
 import { events as childEvents, isChildId, progress as childProgress, readChild } from "./subagents.ts";
 import { AllowanceRefused, decideAllowance, requireIdentity, type AccountAnswer, type IdentityAnswer } from "./gate.ts";
 import { readLimits, type Limits } from "./limits.ts";
@@ -224,6 +225,12 @@ interface Live {
   /** Every call of this turn, by ACP call id: announced, consumed and settled. */
   readonly calls: Map<string, Call>;
   readonly fibers: Set<Fiber.Fiber<void, unknown>>;
+  /**
+   * The permission assertions of this turn. Kept apart from `fibers` because a
+   * generation disposed under the turn interrupts these — the approval prompt it
+   * showed is gone with it — while the turn's own work goes on.
+   */
+  readonly asserts: Set<Fiber.Fiber<void, unknown>>;
   /** Set once this turn's prompt was sent; later usage updates are its own. */
   delivered: boolean;
   /** The count this turn's prompt delivers, which is what an acknowledgement records. */
@@ -398,6 +405,10 @@ export class Sessions {
   /** Sessions that were deleted: nothing may spawn for them again. */
   private readonly closed = new Set<string>();
   private disposed = false;
+  /** The turns this generation disposed of while they still ran; see `dispose`. */
+  private readonly orphans = new Set<Promise<void>>();
+  /** Bridge closers that wait for those turns (index.ts's MCP server). */
+  private readonly bridgeClosers: Array<() => Promise<void>> = [];
   private readonly options: SessionOptions;
   /** The per-model vision facts, read once when no `limits` were given. */
   private cachedLimits?: Limits;
@@ -434,7 +445,10 @@ export class Sessions {
     }
     this.launchable(input.sessionID);
     this.note("turn.queued", { sessionID: input.sessionID });
-    return this.serialised(input.sessionID, () => this.turn(input));
+    // A generation that replaced this one may still be running a turn of this session
+    // (`dispose` leaves it running); the new turn waits for it instead of starting a
+    // second child on the same Vibe session.
+    return exclusive(input.sessionID, () => this.serialised(input.sessionID, () => this.turn(input)));
   }
 
   /** `session.deleted` and every other external stop. Idempotent. */
@@ -479,15 +493,79 @@ export class Sessions {
     entry.child?.cancel(sessionId);
   }
 
-  /** Fences every live turn and terminates every child this object started. */
+  /**
+   * Stops this generation: no new request is admitted, and every idle child is retired.
+   *
+   * A turn in flight is not this generation's to end. A generation is usually disposed
+   * because the host replaced it — a location reboot, a plugin reload — while the
+   * user's request still stands; fencing it there would end a whole agent run with a
+   * "cancelled" stop, which reads to the user as an interrupted answer. So the turn
+   * keeps its child and its bridge route until it settles, and `settled` retires and
+   * unroutes it then. `closeBridge` is what keeps the tool bridge open for it, and
+   * `orphanSettled` is how a caller waits for it. A child left behind by a generation
+   * disposed for good is reaped by the pool's own sweep.
+   */
   async dispose(): Promise<void> {
     this.disposed = true;
     const entries = [...this.entries.values()];
-    await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)));
-    await Promise.all(entries.map((entry) => this.retire(entry, "graceful")));
-    await Promise.all(entries.map((entry) => this.unroute(entry)));
-    this.entries.clear();
-    await Promise.allSettled([...this.pending]);
+    const idle = entries.filter((entry) => entry.live === undefined);
+    // The approval prompts of a turn this generation leaves running are this
+    // generation's to answer, and it is leaving: they end cancelled, the turn goes on.
+    await Promise.all(
+      entries.map((entry) => (entry.live === undefined ? undefined : this.interruptAssertions(entry.live))),
+    );
+    for (const entry of idle) this.forget(entry);
+    await Promise.all(idle.map((entry) => this.retire(entry, "graceful")));
+    await Promise.all(idle.map((entry) => this.unroute(entry)));
+    if (idle.length < entries.length) {
+      // The running turns are what is left; they join themselves in `settled`.
+      for (const tracked of this.pending) this.orphans.add(tracked.then(
+        () => undefined,
+        () => undefined,
+      ));
+    } else {
+      await Promise.allSettled([...this.pending]);
+    }
+    await this.closeBridgeIfSettled();
+  }
+
+  /** Resolves when every turn this generation left running has ended. */
+  async orphanSettled(): Promise<void> {
+    await Promise.allSettled([...this.orphans]);
+    this.orphans.clear();
+  }
+
+  /**
+   * Closes this generation's tool bridge now, or when its last running turn ends: that
+   * turn's tool calls still reach the host through it after the generation was replaced.
+   */
+  async closeBridge(close: () => Promise<void>): Promise<void> {
+    this.bridgeClosers.push(close);
+    await this.closeBridgeIfSettled();
+  }
+
+  private async closeBridgeIfSettled(): Promise<void> {
+    if (!this.disposed) return;
+    if ([...this.entries.values()].some((entry) => entry.live !== undefined)) return;
+    const closers = this.bridgeClosers.splice(0);
+    await Promise.allSettled(closers.map((close) => close()));
+  }
+
+  /**
+   * The end of a disposed generation's turn: retire the child it kept alive and close
+   * the route it kept open, then the bridge itself if this was the last turn.
+   */
+  private async settled(entry: Entry): Promise<void> {
+    if (!this.disposed || entry.live !== undefined) return;
+    this.forget(entry);
+    await this.retire(entry, "graceful");
+    await this.unroute(entry);
+    await this.closeBridgeIfSettled();
+  }
+
+  /** Drops the registry's hold on an entry, unless a newer turn already replaced it. */
+  private forget(entry: Entry): void {
+    if (this.entries.get(entry.sessionID) === entry) this.entries.delete(entry.sessionID);
   }
 
   /** Whether this plugin instance may still start a child for a session. */
@@ -576,6 +654,7 @@ export class Sessions {
       closing: { value: false },
       calls: new Map(),
       fibers: new Set(),
+      asserts: new Set(),
       delivered: false,
     };
     entry.live = live;
@@ -583,6 +662,8 @@ export class Sessions {
       await this.start(entry, live, input, plan);
     } finally {
       if (entry.live === live) entry.live = undefined;
+      // A generation disposed while this turn ran keeps its child and route until now.
+      await this.settled(entry);
     }
   }
 
@@ -1406,7 +1487,7 @@ export class Sessions {
       resources: [...check.resources],
       metadata: { provider: "vibe", tool: mapping.tool },
     }));
-    const outcome = await decide(this.options.assert, asserts, live.fibers);
+    const outcome = await decide(this.options.assert, asserts, live.asserts);
     if (outcome === "interrupted" || live.fenced.value) return { outcome: "cancelled" };
     if (typeof outcome === "object") {
       // A deny rule or a rejection with feedback: it must end the turn carrying
@@ -1617,7 +1698,7 @@ export class Sessions {
         resources: [name],
         metadata: { provider: "vibe", tool: name },
       };
-      const outcome = await decide(this.options.assert, [request], live.fibers);
+      const outcome = await decide(this.options.assert, [request], live.asserts);
       if (outcome !== "allowed") {
         if (typeof outcome === "object") {
           const reason = outcome.reason.trim().length > 0 ? outcome.reason : `the host's policy refused it for ${name}`;
@@ -1661,15 +1742,27 @@ export class Sessions {
 
   // ------------------------------------------------------------------ fencing
 
-  /** Interrupts and *joins* every outstanding assertion fiber of this turn. */
+  /** Interrupts and *joins* every outstanding fiber of this turn: asks and calls. */
   private joinFibers(live: Live): Promise<void> {
     live.closing.value = true;
     live.join ??= (async () => {
-      const fibers = [...live.fibers];
+      const fibers = [...live.fibers, ...live.asserts];
       live.fibers.clear();
+      live.asserts.clear();
       await Promise.all(fibers.map((fiber) => Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)));
     })();
     return live.join;
+  }
+
+  /**
+   * Interrupts the turn's outstanding assertions alone. A disposed generation can no
+   * longer answer the approval prompts it showed — they belong to the host context it
+   * is leaving — so they end cancelled; the turn's own work keeps running.
+   */
+  private async interruptAssertions(live: Live): Promise<void> {
+    const asserts = [...live.asserts];
+    live.asserts.clear();
+    await Promise.all(asserts.map((fiber) => Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)));
   }
 
   /**

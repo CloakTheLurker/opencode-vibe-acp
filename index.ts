@@ -108,7 +108,11 @@ export default Plugin.define({
       // a cached language model resolves this runtime and never a disposed one.
       const generation = randomUUID();
       // OpenCode's own tools for Vibe, over a loopback MCP server (tool-bridge.ts).
+      // The server must outlive this generation while a turn it left running still
+      // calls tools through it (`Sessions.dispose`), so closing it is what the session
+      // registry decides once it exists.
       const mcp = new McpServer();
+      let closeBridge: () => Promise<void> = () => mcp.dispose();
       const calls = new CallMessages();
       const bridge: Bridge = {
         open: (handler) => mcp.open(handler),
@@ -116,7 +120,7 @@ export default Plugin.define({
         tools: async () => offer((await Effect.runPromise(ctx.tool.list())) as unknown as ReadonlyArray<HostTool>),
         messageOf: (sessionID, callID, timeoutMs) => calls.wait(sessionID, callID, timeoutMs),
       };
-      yield* Effect.addFinalizer(() => Effect.promise(() => mcp.dispose()));
+      yield* Effect.addFinalizer(() => Effect.promise(() => closeBridge()));
       yield* Effect.forkScoped(
         ctx.event.subscribe({ types: ["session.tool.called"] } as never).pipe(
           Stream.runForEach((event) =>
@@ -178,6 +182,9 @@ export default Plugin.define({
         assert: (input) => ctx.permission.assert(input as never),
       });
       register(generation, sessions);
+      // From here on the bridge closes when the registry says so: at once when no turn
+      // is running, and when the last one it left running ends.
+      closeBridge = () => sessions.closeBridge(() => mcp.dispose());
       // A steering message is read only before the next model call, and one Vibe
       // turn is the whole agent run: the registry ends that run so the message can
       // arrive, then the next step starts with it. A cancelled turn is a normal

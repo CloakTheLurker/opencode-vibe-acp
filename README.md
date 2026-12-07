@@ -143,7 +143,7 @@ Before a session's first turn, the provider reads the account over ACP. It refus
 
 A provider turn is a whole run of Vibe's agent, such as a build or a test suite. It runs until Vibe answers, you press stop, or the child dies. No client-side timeout cuts it off while Vibe still works.
 
-A plugin reload does end a running turn: reloading replaces the activation, its finalizer fences the turn, and the child is retired. Editing this plugin while a Vibe session works therefore looks like the model stopping. Restart the turn after the reload.
+A plugin reload does not end a running turn. Reloading replaces the activation, and the new one takes new requests; the turn the old activation was carrying keeps its child and its route to OpenCode's tools, and the next request of that session waits for it to finish. Editing this plugin while a Vibe session works therefore no longer looks like the model stopping. Only a stop you press, or the child dying, ends such a turn.
 
 Sometimes a previous turn was cut off, and Vibe still reports it as running. The provider then cancels that turn and sends the same prompt again, for up to five seconds, while Vibe stops the old turn. Vibe accepts nothing when it refuses a prompt this way, so the retry cannot send your message twice.
 
