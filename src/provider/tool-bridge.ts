@@ -10,10 +10,11 @@
 // - `subagent`: it runs nested tool calls through a context only the host builds.
 //
 // A tool is executed the way the host's runner does it — input decoded against the
-// tool's own schema, then `execute` with the session, agent, assistant message and
-// call id — minus the `execute.before`/`execute.after` hooks, which only the host
-// can trigger. The permission check is the session's (see `sessions.ts`): every
-// bridged call is asserted once, with the tool's own permission action.
+// tool's own schema where this build can (see `decode`), then `execute` with the
+// session, agent, assistant message and call id — minus the `execute.before`/
+// `execute.after` hooks, which only the host can trigger. The permission check is the
+// session's (see `sessions.ts`): every bridged call is asserted once, with the tool's
+// own permission action.
 
 import { Cause, Effect, Exit, Option, Schema } from "effect";
 
@@ -118,11 +119,23 @@ function objectSchema(schema: Record<string, unknown>): Record<string, unknown> 
   return schema;
 }
 
-/** Decodes Vibe's arguments the way the host's runner would before `execute`. */
+/**
+ * Decodes Vibe's arguments the way the host's runner would before `execute`, as far
+ * as this build can.
+ *
+ * A tool's schema is built by the host's own Effect build, and its transforms and
+ * checks run on that build's runtime: decoding it here either fails or yields a value
+ * that drops the arguments (`webfetch` rejected every call this way). So an Effect
+ * schema is decoded best-effort, and when that cannot be trusted the arguments reach
+ * `execute` as they were sent — and a default such a schema would have applied
+ * (`webfetch`'s `format`) is not applied. The tool's JSON Schema — the listing Vibe is
+ * given — remains the description of what it takes.
+ */
 export function decode(input: unknown, value: unknown): Effect.Effect<unknown, Error> {
   if (Schema.isSchema(input)) {
     return Schema.decodeUnknownEffect(input as Schema.Top & { DecodingServices: never })(value).pipe(
-      Effect.mapError((error) => new Error(`invalid input: ${String(error.message ?? error).slice(0, 500)}`)),
+      Effect.map((decoded) => (keeps(decoded, value) ? decoded : value)),
+      Effect.orElseSucceed(() => value),
     ) as Effect.Effect<unknown, Error>;
   }
   if (input && typeof input === "object" && "~standard" in input) {
@@ -139,6 +152,16 @@ export function decode(input: unknown, value: unknown): Effect.Effect<unknown, E
   }
   // A JSON Schema tool takes the arguments as they are; the tool checks them.
   return Effect.succeed(value);
+}
+
+/**
+ * Whether a decoded value still carries the caller's arguments. A schema from
+ * another Effect build decodes an object to nothing, and the tool would then run
+ * without an input; the arguments as sent are the better answer.
+ */
+function keeps(decoded: unknown, value: unknown): boolean {
+  if (value === null || typeof value !== "object") return true;
+  return decoded !== null && typeof decoded === "object";
 }
 
 /** Runs one offered tool and turns its result, or its failure, into MCP text. */

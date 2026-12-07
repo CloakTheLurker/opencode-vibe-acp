@@ -7,7 +7,7 @@ import { Effect, Schema } from "effect";
 
 import { CallMessages } from "../../index.ts";
 import { McpServer, SERVER_NAME, type McpHandler } from "../../src/provider/mcp-server.ts";
-import { EXCLUDED, jsonSchema, offer, resultText, type HostTool, type HostToolContext } from "../../src/provider/tool-bridge.ts";
+import { EXCLUDED, jsonSchema, offer, resultText, run, type HostTool, type HostToolContext } from "../../src/provider/tool-bridge.ts";
 import { sameJson, type Bridge } from "../../src/provider/sessions.ts";
 import { harness, text, toolCalls, toolResults, userPrompt, type Assertion } from "./harness.ts";
 import type { Assert } from "../../src/provider/permission.ts";
@@ -110,6 +110,31 @@ test("bridge: an Effect Schema input is compiled to JSON Schema; a non-object on
   assert.equal(jsonSchema({ type: "string" }), undefined);
   assert.equal(jsonSchema(undefined), undefined);
   assert.equal(offer([hostTool("scalar", { type: "string" })]).size, 0);
+});
+
+test("bridge: a schema this build can decode still decodes; one it cannot leaves the arguments as sent", async () => {
+  const context: HostToolContext = {
+    sessionID: "session-1",
+    agent: "build",
+    messageID: "msg_1",
+    id: "c1",
+    progress: () => Effect.void,
+  };
+  const offered = (input: unknown) => offer([hostTool("host_tool", input)]).get("host_tool")!;
+  // A schema built here: decoded, its default applied.
+  const own = Schema.Struct({
+    url: Schema.String,
+    format: Schema.Literals(["text", "markdown", "html"]).pipe(Schema.withDecodingDefault(Effect.succeed("markdown" as const))),
+  });
+  const decoded = await Effect.runPromise(run(offered(own), { url: "https://example.com" }, context));
+  assert.equal(decoded.text, 'ran {"url":"https://example.com","format":"markdown"}');
+  // The host builds a tool's schema with its own Effect build, whose transforms run
+  // on that runtime: `webfetch` rejected every call this way. The tool still runs,
+  // with the arguments as Vibe sent them.
+  const foreign = Schema.Struct({ url: Schema.String, timeout: Schema.String });
+  const kept = await Effect.runPromise(run(offered(foreign), { url: "https://example.com", timeout: 30 }, context));
+  assert.equal(kept.isError, false);
+  assert.equal(kept.text, 'ran {"url":"https://example.com","timeout":30}');
 });
 
 test("bridge: a result's content, else its output, is the text", () => {
