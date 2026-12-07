@@ -113,7 +113,6 @@ export default Plugin.define({
       // registry decides once it exists.
       const mcp = new McpServer();
       let closeBridge: () => Promise<void> = () => mcp.dispose();
-      const calls = new CallMessages();
       const bridge: Bridge = {
         open: (handler) => mcp.open(handler),
         close: (token) => mcp.close(token),
@@ -454,6 +453,15 @@ export class CallMessages {
 
 /** Process-wide: one server activates the plugin once per directory, and every one would race. */
 const CONNECTING = Symbol.for("opencode-vibe-acp.connect-once");
+
+/**
+ * The call table is process-wide too: a bridge that outlives its generation
+ * (`Sessions.dispose`) still answers calls, and the `session.tool.called` events that
+ * name their message are recorded by whichever generation is current. One table, so
+ * the old bridge's waiter and the new generation's recorder meet.
+ */
+const CALLS = Symbol.for("opencode-vibe-acp.call-messages");
+const calls: CallMessages = ((globalThis as Record<symbol, unknown>)[CALLS] ??= new CallMessages()) as CallMessages;
 
 /**
  * Connects the Vibe login the first time the plugin runs. The integration's

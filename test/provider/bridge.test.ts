@@ -176,6 +176,15 @@ test("CallMessages: a waiter is answered by a later record, and times out otherw
   assert.equal(await calls.wait("s", "c1", 10), undefined, "bounded: the oldest is dropped");
 });
 
+test("CallMessages: the table is the process's, so a kept bridge and the next generation meet", () => {
+  // A reload loads a fresh copy of the plugin. The bridge of the generation that was
+  // replaced keeps answering, and the `session.tool.called` events that name the call's
+  // message are recorded by the copy that replaced it: both must read one table, and the
+  // only place that survives a reload is `globalThis`.
+  const shared = (globalThis as Record<symbol, unknown>)[Symbol.for("opencode-vibe-acp.call-messages")];
+  assert.ok(shared instanceof CallMessages, "the call table lives on globalThis");
+});
+
 // ---------------------------------------------------------- through a session
 
 interface Rig {
