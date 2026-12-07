@@ -48,6 +48,7 @@ import {
   waitFor,
   type Harness,
 } from "./harness.ts";
+import type { Assert } from "../../src/provider/permission.ts";
 
 /** How many notifications of one kind the fake has sent so far. */
 function count(h: Harness, kind: string): number {
@@ -1716,9 +1717,44 @@ test("a reload during an active turn resumes without delivering anything twice",
   await revived.dispose();
 });
 
-test("a reload while a permission ask is pending answers it cancelled and keeps the turn", async () => {
+/**
+ * An assertion the test answers itself, the way OpenCode answers one: `allow` and
+ * `deny` are what the approval prompt's buttons do, and `deny` fails the assertion
+ * the way the host does when the prompt is cancelled with the generation. One ACP
+ * request can ask twice (`outside_directory` and the action), so an answer given
+ * once covers every request of that ask.
+ */
+function gated(): { assert: Assert; asked: Promise<void>; allow: () => void; deny: () => void } {
+  let answer: "allowed" | "denied" | undefined;
+  const waiting = new Set<(value: "allowed" | "denied") => void>();
+  let markAsked = () => {};
+  const asked = new Promise<void>((resolve) => {
+    markAsked = resolve;
+  });
+  const settle = (value: "allowed" | "denied") => {
+    answer = value;
+    for (const resolve of waiting) resolve(value);
+    waiting.clear();
+  };
+  const assert: Assert = () =>
+    Effect.suspend(() => {
+      markAsked();
+      const decided =
+        answer === undefined
+          ? new Promise<"allowed" | "denied">((resolve) => waiting.add(resolve))
+          : Promise.resolve(answer);
+      return Effect.flatMap(Effect.promise(() => decided), (value) =>
+        value === "allowed"
+          ? Effect.void
+          : Effect.fail(Object.assign(new Error("Permission denied: external_directory"), { name: "Tool.Error" })),
+      );
+    });
+  return { assert, asked, allow: () => settle("allowed"), deny: () => settle("denied") };
+}
+
+test("a reload while a permission ask is pending keeps the ask, and the turn goes on", async () => {
   const storage = new MemoryStorage();
-  const asked: Parameters<typeof asking>[0] = [];
+  const gate = gated();
   const h = harness(
     {
       turns: [
@@ -1726,40 +1762,82 @@ test("a reload while a permission ask is pending answers it cancelled and keeps 
         [
           { call: { id: "c1", tool: "read_file", input: { filePath: "/elsewhere/target.txt" } } },
           { backgroundPermission: { id: "c1", scope: ["outside_directory"] } },
-          { afterMs: 600 },
+          { afterMs: 300 },
+          { text: "after" },
         ],
       ],
     },
-    { storage, assert: asking(asked), cancelSettleMs: 300 },
+    { storage, assert: gate.assert, cancelSettleMs: 300 },
   );
   await h.drive({ prompt: userPrompt("one") });
   const second = h.settle({ prompt: conversation("one", "two") });
-  await waitFor(() => (asked.length > 0 ? true : undefined));
+  await gate.asked;
   // Reloaded while OpenCode still owns the approval prompt.
   await h.dispose();
+  // The prompt is the host's, not the generation's: it is still answerable.
+  gate.allow();
 
-  // The ask is answered, never left hanging: the generation that carried that prompt
-  // away answers it cancelled as it leaves.
   await waitFor(() => (h.entries("permission-answer").length > 0 ? true : undefined));
   const answers = h.entries("permission-answer");
   assert.equal(answers.length, 1);
-  assert.equal((answers[0]!.answer as { outcome: { outcome: string } }).outcome.outcome, "cancelled");
+  const answered = answers[0]!.answer as { outcome: { outcome: string; optionId?: string } };
+  assert.equal(answered.outcome.outcome, "selected");
+  assert.equal(answered.outcome.optionId, "allow_once");
 
-  // The turn itself is not fenced by the reload: it finishes what it was doing.
+  // The turn is not fenced by the reload: it finishes what it was doing.
   const done = await second;
   assert.equal(done.error, undefined);
+  assert.equal(text(done.parts), "after");
   assert.equal(finish(done.parts)?.finishReason.raw, "end_turn", "the turn ends on its own answer");
   assert.ok(!h.entries("recv").some((entry) => entry.method === "session/cancel"), "the reload sent no cancel");
   assert.ok(!h.events.some((entry) => entry.event === "turn.fenced"), "the turn was not fenced");
+});
 
-  const revived = harness({ turns: [[{ text: "c" }]] }, { storage });
-  const third = await revived.settle({ prompt: conversation("one", "two", "three") });
-  assert.equal(third.error, undefined);
-  assert.equal(revived.entries("recv").filter((entry) => entry.method === "session/load").length, 1);
-  assert.equal(revived.prompts().length, 1);
-  assert.ok(revived.prompts()[0]!.includes("three"));
-  assert.ok(!revived.prompts()[0]!.includes("two"));
-  await revived.dispose();
+test("an ask the host refuses after a reload is not read as the user rejecting it", async () => {
+  const storage = new MemoryStorage();
+  const gate = gated();
+  const h = harness(
+    {
+      turns: [
+        [{ text: "a" }],
+        [
+          { call: { id: "c1", tool: "read_file", input: { filePath: "/elsewhere/target.txt" } } },
+          { backgroundPermission: { id: "c1", scope: ["outside_directory"] } },
+          { afterMs: 300 },
+          { text: "after" },
+        ],
+      ],
+    },
+    { storage, assert: gate.assert, cancelSettleMs: 300 },
+  );
+  await h.drive({ prompt: userPrompt("one") });
+  const second = h.settle({ prompt: conversation("one", "two") });
+  await gate.asked;
+  await h.dispose();
+  // The host cancels the prompt with the generation it belonged to, and says so as a
+  // denial: nobody answered it, so it is not the user's decision.
+  gate.deny();
+
+  await waitFor(() => (h.entries("permission-answer").length > 0 ? true : undefined));
+  assert.equal(
+    (
+      h.entries("permission-answer")[0]!.answer as { outcome: { outcome: string } }
+    ).outcome.outcome,
+    "cancelled",
+  );
+
+  const done = await second;
+  assert.equal(done.error, undefined);
+  // No "The user rejected ..." line, and no fence: the run continues without the tool.
+  assert.equal(text(done.parts), "after");
+  assert.equal(finish(done.parts)?.finishReason.raw, "end_turn");
+  assert.ok(!h.events.some((entry) => entry.event === "turn.fenced"), "the turn was not fenced");
+  assert.ok(!h.entries("recv").some((entry) => entry.method === "session/cancel"), "no cancel was sent");
+  assert.equal(
+    h.events.some((entry) => entry.event === "permission.abandoned"),
+    true,
+    "the refusal is recorded as the generation leaving, not as a rejection",
+  );
 });
 
 // ---------------------------------------------------------------------------

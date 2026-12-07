@@ -64,7 +64,7 @@ import {
   transcript,
   type ImageBlock,
 } from "./prompt.ts";
-import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest, type Check } from "./permission.ts";
+import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest, type Check, type Outcome } from "./permission.ts";
 import { TOOL_PREFIX, type McpHandler, type McpResult, type McpServerSpec } from "./mcp-server.ts";
 import { run as runTool, type Offered } from "./tool-bridge.ts";
 import { exclusive } from "./running.ts";
@@ -225,12 +225,6 @@ interface Live {
   /** Every call of this turn, by ACP call id: announced, consumed and settled. */
   readonly calls: Map<string, Call>;
   readonly fibers: Set<Fiber.Fiber<void, unknown>>;
-  /**
-   * The permission assertions of this turn. Kept apart from `fibers` because a
-   * generation disposed under the turn interrupts these — the approval prompt it
-   * showed is gone with it — while the turn's own work goes on.
-   */
-  readonly asserts: Set<Fiber.Fiber<void, unknown>>;
   /** Set once this turn's prompt was sent; later usage updates are its own. */
   delivered: boolean;
   /** The count this turn's prompt delivers, which is what an acknowledgement records. */
@@ -509,11 +503,6 @@ export class Sessions {
     this.disposed = true;
     const entries = [...this.entries.values()];
     const idle = entries.filter((entry) => entry.live === undefined);
-    // The approval prompts of a turn this generation leaves running are this
-    // generation's to answer, and it is leaving: they end cancelled, the turn goes on.
-    await Promise.all(
-      entries.map((entry) => (entry.live === undefined ? undefined : this.interruptAssertions(entry.live))),
-    );
     for (const entry of idle) this.forget(entry);
     await Promise.all(idle.map((entry) => this.retire(entry, "graceful")));
     await Promise.all(idle.map((entry) => this.unroute(entry)));
@@ -654,7 +643,6 @@ export class Sessions {
       closing: { value: false },
       calls: new Map(),
       fibers: new Set(),
-      asserts: new Set(),
       delivered: false,
     };
     entry.live = live;
@@ -1455,6 +1443,26 @@ export class Sessions {
   // --------------------------------------------------------------- permissions
 
   /**
+   * Whether a failed ask is the context going away rather than the user's decision.
+   *
+   * A generation the host replaced cannot carry an approval: the prompts it showed go
+   * with it, and OpenCode fails the assertion that was still pending (`Permission
+   * denied: <action>`) for a question nobody answered. Reading that as a rejection
+   * would fence a whole run over it, and the host would then report the call it had
+   * already announced as missing its result. The ask is answered cancelled instead, so
+   * Vibe decides what to do without the tool and the turn goes on.
+   */
+  private abandoned(outcome: Outcome, tool: string, sessionID: string): boolean {
+    if (!this.disposed || outcome === "allowed") return false;
+    this.note("permission.abandoned", {
+      sessionID,
+      tool,
+      outcome: typeof outcome === "object" ? "denied" : outcome,
+    });
+    return true;
+  }
+
+  /**
    * One ask, relayed to OpenCode's own actions and asserted through the public Effect
    * entry, with the session's effective agent. Anything unmapped or mismatched is
    * answered cancelled; a granted request is `allow_once`. A denial (a `Tool.Error`:
@@ -1487,8 +1495,9 @@ export class Sessions {
       resources: [...check.resources],
       metadata: { provider: "vibe", tool: mapping.tool },
     }));
-    const outcome = await decide(this.options.assert, asserts, live.asserts);
+    const outcome = await decide(this.options.assert, asserts, live.fibers);
     if (outcome === "interrupted" || live.fenced.value) return { outcome: "cancelled" };
+    if (this.abandoned(outcome, mapping.tool, entry.sessionID)) return { outcome: "cancelled" };
     if (typeof outcome === "object") {
       // A deny rule or a rejection with feedback: it must end the turn carrying
       // its reason, not be a blind `reject_once` the model never reads. Surface
@@ -1698,7 +1707,10 @@ export class Sessions {
         resources: [name],
         metadata: { provider: "vibe", tool: name },
       };
-      const outcome = await decide(this.options.assert, [request], live.asserts);
+      const outcome = await decide(this.options.assert, [request], live.fibers);
+      if (this.abandoned(outcome, name, entry.sessionID)) {
+        return { text: `OpenCode did not allow ${name}.`, isError: true };
+      }
       if (outcome !== "allowed") {
         if (typeof outcome === "object") {
           const reason = outcome.reason.trim().length > 0 ? outcome.reason : `the host's policy refused it for ${name}`;
@@ -1742,27 +1754,15 @@ export class Sessions {
 
   // ------------------------------------------------------------------ fencing
 
-  /** Interrupts and *joins* every outstanding fiber of this turn: asks and calls. */
+  /** Interrupts and *joins* every outstanding assertion fiber of this turn. */
   private joinFibers(live: Live): Promise<void> {
     live.closing.value = true;
     live.join ??= (async () => {
-      const fibers = [...live.fibers, ...live.asserts];
+      const fibers = [...live.fibers];
       live.fibers.clear();
-      live.asserts.clear();
       await Promise.all(fibers.map((fiber) => Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)));
     })();
     return live.join;
-  }
-
-  /**
-   * Interrupts the turn's outstanding assertions alone. A disposed generation can no
-   * longer answer the approval prompts it showed — they belong to the host context it
-   * is leaving — so they end cancelled; the turn's own work keeps running.
-   */
-  private async interruptAssertions(live: Live): Promise<void> {
-    const asserts = [...live.asserts];
-    live.asserts.clear();
-    await Promise.all(asserts.map((fiber) => Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)));
   }
 
   /**
