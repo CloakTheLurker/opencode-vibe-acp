@@ -16,7 +16,7 @@
 // session's (see `sessions.ts`): every bridged call is asserted once, with the tool's
 // own permission action.
 
-import { Cause, Effect, Exit, Option, Schema } from "effect";
+import { Cause, Effect, Exit, Option, Schema, SchemaAST } from "effect";
 
 import type { McpResult, McpTool } from "./mcp-server.ts";
 
@@ -124,18 +124,20 @@ function objectSchema(schema: Record<string, unknown>): Record<string, unknown> 
  * as this build can.
  *
  * A tool's schema is built by the host's own Effect build, and its transforms and
- * checks run on that build's runtime: decoding it here either fails or yields a value
- * that drops the arguments (`webfetch` rejected every call this way). So an Effect
- * schema is decoded best-effort, and when that cannot be trusted the arguments reach
- * `execute` as they were sent — and a default such a schema would have applied
- * (`webfetch`'s `format`) is not applied. The tool's JSON Schema — the listing Vibe is
- * given — remains the description of what it takes.
+ * checks run on that build's runtime: decoding one here either fails or yields a value
+ * that drops the arguments (`webfetch` rejected every call with `Missing key at
+ * ["format"]`). Such arguments reach `execute` as they were sent — and a default that
+ * schema would have applied (`webfetch`'s `format`) is not applied. The tool's JSON
+ * Schema — the listing Vibe is given — remains the description of what it takes.
+ *
+ * A schema this build made is decoded strictly: its transforms and checks do run here,
+ * so invalid arguments must fail rather than fall through to `execute`.
  */
 export function decode(input: unknown, value: unknown): Effect.Effect<unknown, Error> {
   if (Schema.isSchema(input)) {
+    if (!ownAst(input as { ast?: unknown })) return Effect.succeed(value);
     return Schema.decodeUnknownEffect(input as Schema.Top & { DecodingServices: never })(value).pipe(
-      Effect.map((decoded) => (keeps(decoded, value) ? decoded : value)),
-      Effect.orElseSucceed(() => value),
+      Effect.mapError((error) => new Error(`invalid input: ${explain(error)}`)),
     ) as Effect.Effect<unknown, Error>;
   }
   if (input && typeof input === "object" && "~standard" in input) {
@@ -155,13 +157,24 @@ export function decode(input: unknown, value: unknown): Effect.Effect<unknown, E
 }
 
 /**
- * Whether a decoded value still carries the caller's arguments. A schema from
- * another Effect build decodes an object to nothing, and the tool would then run
- * without an input; the arguments as sent are the better answer.
+ * Whether a schema's AST was built by this copy of Effect.
+ *
+ * A schema from the host's build carries the same process-wide `TypeId`, so
+ * `Schema.isSchema` cannot tell the two apart; the AST is the evidence. Its `_tag` names
+ * the class in `SchemaAST` (`SchemaAST.Base` does not exist in effect 4.1.0), and only
+ * this build's class sits in the prototype chain of an AST it made.
  */
-function keeps(decoded: unknown, value: unknown): boolean {
-  if (value === null || typeof value !== "object") return true;
-  return decoded !== null && typeof decoded === "object";
+function ownAst(schema: { ast?: unknown }): boolean {
+  const ast = schema.ast as { _tag?: unknown } | null | undefined;
+  if (ast === null || typeof ast !== "object") return false;
+  const cls = (SchemaAST as Record<string, unknown>)[String(ast._tag)];
+  return typeof cls === "function" && ast instanceof cls;
+}
+
+/** The reason a schema refused the arguments: Effect's own parse message. */
+function explain(error: unknown): string {
+  const message = (error as { message?: unknown })?.message;
+  return String(typeof message === "string" && message.length > 0 ? message : error).slice(0, 500);
 }
 
 /** Runs one offered tool and turns its result, or its failure, into MCP text. */
