@@ -9,7 +9,7 @@
 // On `globalThis`, like the router: a reload loads a fresh copy of this module while
 // the turn still belongs to the old copy, and a table per copy would let both run.
 
-const TABLE = Symbol.for("opencode-vibe-acp.running");
+const TABLE = Symbol.for("opencode-vibe-acp.running.v1");
 const queues: Map<string, Promise<void>> = ((globalThis as Record<symbol, unknown>)[TABLE] ??= new Map()) as Map<
   string,
   Promise<void>

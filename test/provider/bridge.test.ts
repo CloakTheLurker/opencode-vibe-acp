@@ -181,7 +181,7 @@ test("CallMessages: the table is the process's, so a kept bridge and the next ge
   // replaced keeps answering, and the `session.tool.called` events that name the call's
   // message are recorded by the copy that replaced it: both must read one table, and the
   // only place that survives a reload is `globalThis`.
-  const shared = (globalThis as Record<symbol, unknown>)[Symbol.for("opencode-vibe-acp.call-messages")];
+  const shared = (globalThis as Record<symbol, unknown>)[Symbol.for("opencode-vibe-acp.call-messages.v1")];
   assert.ok(shared instanceof CallMessages, "the call table lives on globalThis");
 });
 
