@@ -1,4 +1,5 @@
 # opencode-vibe-acp
+## (SUPERCEDED BY UPSTREAM)
 
 An OpenCode plugin for Mistral Vibe's own agent. It talks to Vibe over the [Agent Client Protocol](https://agentclientprotocol.com/) (`vibe-acp`) and gives OpenCode two ways to use it:
 
